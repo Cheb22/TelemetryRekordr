@@ -1,0 +1,478 @@
+"""Multi-clip timeline model with trims, splits, transitions, speed ramps, PiP, and FIT sync."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from app.fit_parser import HighlightMarker, TelemetrySeries
+from app.video_probe import MediaInfo
+
+SUPPORTED_TRANSITIONS: Tuple[str, ...] = (
+    "none",
+    "fade",
+    "dissolve",
+    "smoothleft",
+    "smoothright",
+    "wipeleft",
+    "wiperight",
+    "circleopen",
+    "fadeblack",
+)
+
+MIN_SPEED = 0.5
+MAX_SPEED = 8.0
+MIN_CLIP_DURATION = 0.1
+
+
+@dataclass
+class TimelineClip:
+    """Single video clip segment placed on the primary timeline."""
+
+    source_path: str
+    media_info: MediaInfo
+    in_point: float = 0.0
+    out_point: Optional[float] = None
+    speed: float = 1.0
+    transition_in: str = "none"
+    transition_duration: float = 0.0
+    label: str = ""
+    id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
+
+    def __post_init__(self) -> None:
+        if self.out_point is None or self.out_point <= 0.0:
+            self.out_point = max(MIN_CLIP_DURATION, self.media_info.duration)
+        self.in_point = max(0.0, min(self.in_point, self.media_info.duration))
+        self.out_point = max(
+            self.in_point + MIN_CLIP_DURATION,
+            min(self.out_point, max(self.media_info.duration, self.in_point + MIN_CLIP_DURATION)),
+        )
+        self.speed = max(MIN_SPEED, min(MAX_SPEED, float(self.speed)))
+        if self.transition_in not in SUPPORTED_TRANSITIONS:
+            self.transition_in = "none"
+        if self.transition_in == "none":
+            self.transition_duration = 0.0
+        else:
+            self.transition_duration = max(0.0, float(self.transition_duration))
+        if not self.label:
+            self.label = Path(self.source_path).name
+
+    @property
+    def source_duration(self) -> float:
+        assert self.out_point is not None
+        return max(0.0, self.out_point - self.in_point)
+
+    @property
+    def output_duration(self) -> float:
+        return self.source_duration / self.speed
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "source_path": self.source_path,
+            "media_info": self.media_info.to_dict(),
+            "in_point": self.in_point,
+            "out_point": self.out_point,
+            "speed": self.speed,
+            "transition_in": self.transition_in,
+            "transition_duration": self.transition_duration,
+            "label": self.label,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TimelineClip":
+        return cls(
+            id=str(data.get("id") or uuid.uuid4().hex[:10]),
+            source_path=str(data["source_path"]),
+            media_info=MediaInfo.from_dict(data["media_info"]),
+            in_point=float(data.get("in_point", 0.0)),
+            out_point=float(data["out_point"]) if data.get("out_point") is not None else None,
+            speed=float(data.get("speed", 1.0)),
+            transition_in=str(data.get("transition_in", "none")),
+            transition_duration=float(data.get("transition_duration", 0.0)),
+            label=str(data.get("label", "")),
+        )
+
+
+@dataclass
+class PipClip:
+    """Optional secondary Picture-in-Picture (e.g. rear-facing camera) track."""
+
+    source_path: str
+    media_info: MediaInfo
+    timeline_offset_s: float = 0.0  # Timeline time when PiP source_time=in_point starts
+    in_point: float = 0.0
+    out_point: Optional[float] = None
+    x: float = 0.72  # Normalized [0..1]
+    y: float = 0.04
+    width: float = 0.25
+    height: float = 0.25
+    horizontal_flip: bool = False  # Mirror toggle for rear-facing cameras
+    opacity: float = 1.0
+    mute_audio: bool = True
+    enabled: bool = True
+
+    def __post_init__(self) -> None:
+        if self.out_point is None or self.out_point <= 0.0:
+            self.out_point = max(MIN_CLIP_DURATION, self.media_info.duration)
+        self.opacity = max(0.1, min(1.0, float(self.opacity)))
+
+    def source_time_at(self, timeline_time: float) -> Optional[float]:
+        """Return source seconds in PiP clip for a given timeline time, or None if inactive."""
+        if not self.enabled:
+            return None
+        local = timeline_time - self.timeline_offset_s + self.in_point
+        assert self.out_point is not None
+        if local < self.in_point or local > self.out_point:
+            return None
+        return local
+
+    def to_dict(self) -> dict:
+        return {
+            "source_path": self.source_path,
+            "media_info": self.media_info.to_dict(),
+            "timeline_offset_s": self.timeline_offset_s,
+            "in_point": self.in_point,
+            "out_point": self.out_point,
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+            "horizontal_flip": self.horizontal_flip,
+            "opacity": self.opacity,
+            "mute_audio": self.mute_audio,
+            "enabled": self.enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "PipClip":
+        return cls(
+            source_path=str(data["source_path"]),
+            media_info=MediaInfo.from_dict(data["media_info"]),
+            timeline_offset_s=float(data.get("timeline_offset_s", 0.0)),
+            in_point=float(data.get("in_point", 0.0)),
+            out_point=float(data["out_point"]) if data.get("out_point") is not None else None,
+            x=float(data.get("x", 0.72)),
+            y=float(data.get("y", 0.04)),
+            width=float(data.get("width", 0.25)),
+            height=float(data.get("height", 0.25)),
+            horizontal_flip=bool(data.get("horizontal_flip", False)),
+            opacity=float(data.get("opacity", 1.0)),
+            mute_audio=bool(data.get("mute_audio", True)),
+            enabled=bool(data.get("enabled", True)),
+        )
+
+
+@dataclass(frozen=True)
+class ClipSegment:
+    """Resolved position of a TimelineClip on the composite output timeline."""
+
+    clip_index: int
+    clip: TimelineClip
+    timeline_start: float
+    timeline_end: float
+    effective_transition_in: float
+    xfade_offset: float  # FFmpeg xfade offset relative to accumulated stream
+
+
+@dataclass(frozen=True)
+class SourceTimeMapping:
+    """Exact mapping from an output timeline timestamp back to source video & UTC time."""
+
+    clip_index: int
+    clip: TimelineClip
+    timeline_time_s: float
+    source_time_s: float
+    source_utc: Optional[float]
+
+
+@dataclass(frozen=True)
+class TimelineHighlight:
+    """Telemetry highlight projected onto the composite timeline."""
+
+    timeline_time_s: float
+    marker: HighlightMarker
+
+
+class Timeline:
+    """Multi-clip timeline supporting trims, splits, transitions, speed changes, and PiP."""
+
+    def __init__(
+        self,
+        clips: Optional[List[TimelineClip]] = None,
+        pip_clip: Optional[PipClip] = None,
+        telemetry_offset_s: float = 0.0,
+    ) -> None:
+        self.clips: List[TimelineClip] = list(clips or [])
+        self.pip_clip: Optional[PipClip] = pip_clip
+        self.telemetry_offset_s: float = float(telemetry_offset_s)
+
+    def add_clip(
+        self,
+        media_info: MediaInfo,
+        transition_in: str = "none",
+        transition_duration: float = 0.0,
+        speed: float = 1.0,
+        label: str = "",
+    ) -> TimelineClip:
+        clip = TimelineClip(
+            source_path=media_info.path,
+            media_info=media_info,
+            in_point=0.0,
+            out_point=media_info.duration,
+            speed=speed,
+            transition_in=transition_in if self.clips else "none",
+            transition_duration=transition_duration if self.clips else 0.0,
+            label=label,
+        )
+        self.clips.append(clip)
+        return clip
+
+    def remove_clip(self, index: int) -> TimelineClip:
+        if not (0 <= index < len(self.clips)):
+            raise IndexError(f"Clip index out of range: {index}")
+        removed = self.clips.pop(index)
+        if self.clips:
+            self.clips[0].transition_in = "none"
+            self.clips[0].transition_duration = 0.0
+        return removed
+
+    def move_clip(self, from_index: int, to_index: int) -> None:
+        if not (0 <= from_index < len(self.clips)) or not (0 <= to_index < len(self.clips)):
+            raise IndexError("Clip reorder index out of range.")
+        if from_index == to_index:
+            return
+        clip = self.clips.pop(from_index)
+        self.clips.insert(to_index, clip)
+        if self.clips:
+            self.clips[0].transition_in = "none"
+            self.clips[0].transition_duration = 0.0
+
+    def trim_clip(self, index: int, in_point: float, out_point: float) -> None:
+        clip = self.clips[index]
+        max_dur = max(clip.media_info.duration, MIN_CLIP_DURATION)
+        new_in = max(0.0, min(in_point, max_dur - MIN_CLIP_DURATION))
+        new_out = max(new_in + MIN_CLIP_DURATION, min(out_point, max_dur))
+        clip.in_point = new_in
+        clip.out_point = new_out
+
+    def set_clip_speed(self, index: int, speed: float) -> None:
+        clip = self.clips[index]
+        clip.speed = max(MIN_SPEED, min(MAX_SPEED, float(speed)))
+
+    def set_clip_transition(self, index: int, transition: str, duration: float = 0.5) -> None:
+        clip = self.clips[index]
+        if index == 0 or transition == "none" or transition not in SUPPORTED_TRANSITIONS:
+            clip.transition_in = "none"
+            clip.transition_duration = 0.0
+        else:
+            clip.transition_in = transition
+            clip.transition_duration = max(0.05, float(duration))
+
+    def split_clip_at(self, timeline_time: float) -> Optional[Tuple[TimelineClip, TimelineClip]]:
+        """Split the clip at `timeline_time` into two contiguous clips."""
+        mapping = self.map_timeline_time(timeline_time)
+        if mapping is None:
+            return None
+
+        clip = mapping.clip
+        src_t = mapping.source_time_s
+        assert clip.out_point is not None
+
+        if src_t - clip.in_point < MIN_CLIP_DURATION or clip.out_point - src_t < MIN_CLIP_DURATION:
+            return None
+
+        right_clip = TimelineClip(
+            source_path=clip.source_path,
+            media_info=clip.media_info,
+            in_point=src_t,
+            out_point=clip.out_point,
+            speed=clip.speed,
+            transition_in="none",
+            transition_duration=0.0,
+            label=f"{clip.label} (2)",
+        )
+        clip.out_point = src_t
+        self.clips.insert(mapping.clip_index + 1, right_clip)
+        return (clip, right_clip)
+
+    def segments(self) -> List[ClipSegment]:
+        """Compute exact timeline start/end positions with clamped xfade overlaps."""
+        result: List[ClipSegment] = []
+        cursor = 0.0
+        prev_out_dur = 0.0
+
+        for idx, clip in enumerate(self.clips):
+            out_dur = clip.output_duration
+            if idx == 0 or clip.transition_in == "none" or clip.transition_duration <= 0.0:
+                eff_trans = 0.0
+            else:
+                # Clamp transition to <= 45% of the shorter adjacent clip so xfade never fails.
+                max_safe = 0.45 * min(prev_out_dur, out_dur)
+                eff_trans = max(0.0, min(clip.transition_duration, max_safe))
+
+            start = max(0.0, cursor - eff_trans)
+            end = start + out_dur
+            result.append(
+                ClipSegment(
+                    clip_index=idx,
+                    clip=clip,
+                    timeline_start=start,
+                    timeline_end=end,
+                    effective_transition_in=eff_trans,
+                    xfade_offset=start,
+                )
+            )
+            cursor = end
+            prev_out_dur = out_dur
+
+        return result
+
+    def total_duration(self) -> float:
+        segs = self.segments()
+        return segs[-1].timeline_end if segs else 0.0
+
+    def map_timeline_time(self, timeline_time: float) -> Optional[SourceTimeMapping]:
+        """Map an output timeline timestamp to the exact source clip & UTC timestamp.
+
+        During a crossfade overlap between clip i-1 and clip i, timestamps before the
+        transition midpoint follow clip i-1 and timestamps at/after the midpoint follow
+        clip i, maintaining smooth, monotonic sync across cuts, trims, fades, and speed ramps.
+        """
+        segs = self.segments()
+        if not segs:
+            return None
+
+        t = max(0.0, min(timeline_time, segs[-1].timeline_end))
+        chosen = segs[-1]
+
+        for idx, seg in enumerate(segs):
+            # Effective ownership boundary against the next clip's xfade overlap
+            if idx + 1 < len(segs):
+                next_seg = segs[idx + 1]
+                overlap_start = next_seg.timeline_start
+                overlap_end = seg.timeline_end
+                boundary = (overlap_start + overlap_end) / 2.0
+            else:
+                boundary = seg.timeline_end + 1e-6
+
+            if t < boundary:
+                chosen = seg
+                break
+
+        local_out = max(0.0, t - chosen.timeline_start)
+        src_t = chosen.clip.in_point + local_out * chosen.clip.speed
+        assert chosen.clip.out_point is not None
+        src_t = max(chosen.clip.in_point, min(src_t, chosen.clip.out_point))
+
+        base_utc = chosen.clip.media_info.creation_timestamp
+        src_utc = (base_utc + src_t) if base_utc is not None else None
+
+        return SourceTimeMapping(
+            clip_index=chosen.clip_index,
+            clip=chosen.clip,
+            timeline_time_s=t,
+            source_time_s=src_t,
+            source_utc=src_utc,
+        )
+
+    def map_source_utc_to_timeline(self, utc_timestamp: float) -> Optional[float]:
+        """Project a telemetry UTC timestamp (accounting for telemetry_offset_s) onto timeline time."""
+        # Video source UTC + telemetry_offset_s == telemetry UTC -> source UTC = telemetry UTC - offset
+        target_video_utc = utc_timestamp - self.telemetry_offset_s
+        for seg in self.segments():
+            base_utc = seg.clip.media_info.creation_timestamp
+            if base_utc is None:
+                continue
+            assert seg.clip.out_point is not None
+            clip_utc_start = base_utc + seg.clip.in_point
+            clip_utc_end = base_utc + seg.clip.out_point
+            if clip_utc_start <= target_video_utc <= clip_utc_end:
+                src_offset = target_video_utc - clip_utc_start
+                return seg.timeline_start + (src_offset / seg.clip.speed)
+        return None
+
+    def project_highlights(self, series: Optional[TelemetrySeries]) -> List[TimelineHighlight]:
+        """Project auto-detected FIT highlight markers onto timeline positions."""
+        if series is None or not self.clips:
+            return []
+        highlights: List[TimelineHighlight] = []
+        total = self.total_duration()
+        for marker in series.detect_highlights():
+            t = self.map_source_utc_to_timeline(marker.timestamp)
+            if t is None:
+                # Fallback to relative elapsed mapping if video lacks UTC timestamps
+                if self.clips[0].media_info.creation_timestamp is None:
+                    rel_t = marker.elapsed_s - self.telemetry_offset_s
+                    if 0.0 <= rel_t <= total:
+                        t = rel_t
+            if t is not None and 0.0 <= t <= total:
+                highlights.append(TimelineHighlight(timeline_time_s=t, marker=marker))
+        highlights.sort(key=lambda h: h.timeline_time_s)
+        return highlights
+
+    def auto_sync_offset(self, series: TelemetrySeries) -> float:
+        """Compute initial telemetry_offset_s aligning the first clip to the FIT series.
+
+        When video and FIT clocks both carry accurate UTC timestamps, offset is 0.0.
+        If video creation_time falls completely outside the FIT activity range, aligns
+        first clip start to FIT start so gauges immediately show activity data.
+        """
+        if not self.clips:
+            return 0.0
+        first_clip = self.clips[0]
+        base_utc = first_clip.media_info.creation_timestamp
+        if base_utc is None:
+            self.telemetry_offset_s = 0.0
+            return 0.0
+
+        clip_start_utc = base_utc + first_clip.in_point
+        fit_start = series.start_timestamp
+        fit_end = series.start_timestamp + series.duration_s
+
+        if fit_start - 30.0 <= clip_start_utc <= fit_end + 30.0:
+            # Already within the same UTC recording window
+            self.telemetry_offset_s = 0.0
+        else:
+            # Camera clock likely uncalibrated (e.g. local vs UTC or wrong date): align starts
+            self.telemetry_offset_s = fit_start - clip_start_utc
+
+        return self.telemetry_offset_s
+
+    def auto_align_pip(self, pip_media: MediaInfo) -> PipClip:
+        """Create/align a PiP clip based on creation_time difference against clip 0."""
+        offset_s = 0.0
+        if self.clips:
+            primary_ts = self.clips[0].media_info.creation_timestamp
+            pip_ts = pip_media.creation_timestamp
+            if primary_ts is not None and pip_ts is not None:
+                delta = pip_ts - (primary_ts + self.clips[0].in_point)
+                # Only apply UTC delta if within a reasonable 4-hour session window
+                if abs(delta) <= 4 * 3600:
+                    offset_s = delta / self.clips[0].speed
+        self.pip_clip = PipClip(
+            source_path=pip_media.path,
+            media_info=pip_media,
+            timeline_offset_s=offset_s,
+        )
+        return self.pip_clip
+
+    def to_dict(self) -> dict:
+        return {
+            "clips": [c.to_dict() for c in self.clips],
+            "pip_clip": self.pip_clip.to_dict() if self.pip_clip else None,
+            "telemetry_offset_s": self.telemetry_offset_s,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Timeline":
+        clips = [TimelineClip.from_dict(c) for c in data.get("clips") or []]
+        pip_raw = data.get("pip_clip")
+        pip = PipClip.from_dict(pip_raw) if pip_raw else None
+        return cls(
+            clips=clips,
+            pip_clip=pip,
+            telemetry_offset_s=float(data.get("telemetry_offset_s", 0.0)),
+        )

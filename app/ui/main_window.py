@@ -1,0 +1,763 @@
+"""Main window orchestrating TelemetryStudio preview, timeline, inspector, projects, and diagnostics."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+from typing import List, Optional
+
+from PySide6.QtCore import Qt, QThreadPool, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QMainWindow,
+    QMessageBox,
+    QSplitter,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app import APP_NAME, APP_VERSION, PROJECT_EXT
+from app.exporter import ExportProgress, ExportResult, ExportSettings
+from app.fit_parser import TelemetrySample, TelemetrySeries, parse_fit_file
+from app.gauge_layout import GaugeLayout
+from app.paths import (
+    get_ffmpeg_path,
+    get_ffprobe_path,
+    get_logs_dir,
+    get_projects_dir,
+    get_user_presets_dir,
+    has_ffmpeg,
+)
+from app.project import StudioProject
+from app.ui.inspector_panel import InspectorPanel
+from app.ui.preview_canvas import PreviewCanvas
+from app.ui.timeline_widget import TimelineWidget
+from app.ui.workers import (
+    EncoderProbeThread,
+    ExportThread,
+    FrameDecodeWorker,
+    ThumbnailWorker,
+)
+from app.video_probe import (
+    EncoderProfile,
+    collect_video_files,
+    group_gopro_chapters,
+    probe_video,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class MainWindow(QMainWindow):
+    """TelemetryStudio dark-mode main desktop application window."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
+        self.resize(1420, 860)
+
+        self.project = StudioProject()
+        self.project_path: Optional[Path] = None
+        self.series: Optional[TelemetrySeries] = None
+        self._playhead: float = 0.0
+        self._decode_req_id: int = 0
+        self._transparent_preview: bool = False
+        self._detected_encoders: List[EncoderProfile] = []
+
+        self._thread_pool = QThreadPool.globalInstance()
+        self._export_thread: Optional[ExportThread] = None
+        self._encoder_probe_thread: Optional[EncoderProbeThread] = None
+
+        self._play_timer = QTimer(self)
+        self._play_timer.setInterval(100)  # 10 fps snappy preview playback step
+        self._play_timer.timeout.connect(self._on_playback_tick)
+
+        self._build_ui()
+        self._build_menus()
+        self._start_encoder_probe()
+        self._update_status_bar()
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        self.setCentralWidget(central)
+
+        main_splitter = QSplitter(Qt.Horizontal, central)
+
+        # Left column: Preview Canvas (top) + Timeline & Splicer Strip (bottom)
+        left_splitter = QSplitter(Qt.Vertical)
+        self.preview_canvas = PreviewCanvas(self.project.active_layout, self)
+        self.preview_canvas.layout_changed.connect(self._on_canvas_layout_changed)
+        self.preview_canvas.gauge_selected.connect(self._on_gauge_selected)
+        self.preview_canvas.before_after_toggled.connect(self._on_canvas_before_after)
+        left_splitter.addWidget(self.preview_canvas)
+
+        self.timeline_widget = TimelineWidget(self.project.timeline, self)
+        self.timeline_widget.play_toggled.connect(self._on_play_toggled)
+        self.timeline_widget.playhead_changed.connect(self._on_playhead_changed)
+        self.timeline_widget.import_videos_requested.connect(self._on_import_videos)
+        self.timeline_widget.import_folder_requested.connect(self._on_import_folder)
+        self.timeline_widget.import_pip_requested.connect(self._on_import_pip)
+        self.timeline_widget.timeline_modified.connect(self._on_timeline_modified)
+        self.timeline_widget.track_canvas.highlight_clicked.connect(
+            lambda t, lbl: self.statusBar().showMessage(f"Jumped to highlight: {lbl}", 4000)
+        )
+        left_splitter.addWidget(self.timeline_widget)
+        left_splitter.setStretchFactor(0, 4)
+        left_splitter.setStretchFactor(1, 1)
+
+        main_splitter.addWidget(left_splitter)
+
+        # Right column: Tabbed Inspector
+        self.inspector = InspectorPanel(
+            layout=self.project.active_layout,
+            color_settings=self.project.color_settings,
+            export_settings=self.project.export_settings,
+            parent=self,
+        )
+        self.inspector.fit_import_requested.connect(self._on_import_fit)
+        self.inspector.auto_sync_requested.connect(self._on_auto_sync)
+        self.inspector.offset_changed.connect(self._on_offset_changed)
+        self.inspector.layout_settings_changed.connect(self._on_layout_settings_changed)
+        self.inspector.gauge_visibility_changed.connect(self._on_gauge_visibility_changed)
+        self.inspector.save_layout_requested.connect(self._on_save_layout_json)
+        self.inspector.load_layout_requested.connect(self._on_load_layout_json)
+        self.inspector.reset_layout_requested.connect(self._on_reset_layout)
+        self.inspector.color_settings_changed.connect(self._on_color_settings_changed)
+        self.inspector.before_after_requested.connect(self.preview_canvas.set_before_after)
+        self.inspector.export_mode_changed.connect(self._on_export_mode_changed)
+        self.inspector.export_started.connect(self._on_start_export)
+        self.inspector.export_cancelled.connect(self._on_cancel_export)
+        main_splitter.addWidget(self.inspector)
+
+        main_splitter.setStretchFactor(0, 3)
+        main_splitter.setStretchFactor(1, 1)
+
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(main_splitter)
+
+    def _build_menus(self) -> None:
+        menu_bar = self.menuBar()
+
+        # File Menu
+        m_file = menu_bar.addMenu("&File")
+
+        act_new = QAction("&New Project", self)
+        act_new.setShortcut(QKeySequence.New)
+        act_new.triggered.connect(self._on_new_project)
+        m_file.addAction(act_new)
+
+        act_open = QAction("&Open Project (.tstudio)…", self)
+        act_open.setShortcut(QKeySequence.Open)
+        act_open.triggered.connect(self._on_open_project)
+        m_file.addAction(act_open)
+
+        act_save = QAction("&Save Project", self)
+        act_save.setShortcut(QKeySequence.Save)
+        act_save.triggered.connect(self._on_save_project)
+        m_file.addAction(act_save)
+
+        act_save_as = QAction("Save Project &As…", self)
+        act_save_as.setShortcut(QKeySequence.SaveAs)
+        act_save_as.triggered.connect(self._on_save_project_as)
+        m_file.addAction(act_save_as)
+
+        m_file.addSeparator()
+
+        act_imp_vid = QAction("Import Video(s)…", self)
+        act_imp_vid.triggered.connect(self._on_import_videos)
+        m_file.addAction(act_imp_vid)
+
+        act_imp_dir = QAction("Import Folder (GoPro Chapter Auto-Stitch)…", self)
+        act_imp_dir.triggered.connect(self._on_import_folder)
+        m_file.addAction(act_imp_dir)
+
+        act_imp_fit = QAction("Import .fit Activity…", self)
+        act_imp_fit.triggered.connect(self._on_import_fit)
+        m_file.addAction(act_imp_fit)
+
+        m_file.addSeparator()
+        act_exit = QAction("E&xit", self)
+        act_exit.triggered.connect(self.close)
+        m_file.addAction(act_exit)
+
+        # Layout Menu
+        m_layout = menu_bar.addMenu("&Layout")
+        act_reset_16 = QAction("Reset 16:9 Gauge Layout", self)
+        act_reset_16.triggered.connect(lambda: self._reset_aspect_layout("16:9"))
+        m_layout.addAction(act_reset_16)
+
+        act_reset_9 = QAction("Reset 9:16 Gauge Layout", self)
+        act_reset_9.triggered.connect(lambda: self._reset_aspect_layout("9:16"))
+        m_layout.addAction(act_reset_9)
+
+        # Diagnostics Menu
+        m_diag = menu_bar.addMenu("&Diagnostics")
+        act_logs = QAction("Open Logs Folder", self)
+        act_logs.triggered.connect(self._on_open_logs_folder)
+        m_diag.addAction(act_logs)
+
+        act_sys = QAction("FFmpeg && Hardware Encoders Info…", self)
+        act_sys.triggered.connect(self._on_show_diagnostics)
+        m_diag.addAction(act_sys)
+
+    def _start_encoder_probe(self) -> None:
+        self._encoder_probe_thread = EncoderProbeThread(self)
+        self._encoder_probe_thread.encoders_ready.connect(self._on_encoders_probed)
+        self._encoder_probe_thread.start()
+
+    def _on_encoders_probed(self, profiles: List[EncoderProfile]) -> None:
+        self._detected_encoders = profiles
+        self.inspector.set_available_encoders(profiles)
+        hw = [p.name for p in profiles if p.is_hardware]
+        if hw:
+            self.statusBar().showMessage(f"Detected GPU encoders: {', '.join(hw)}", 5000)
+
+    def _update_status_bar(self) -> None:
+        ff_state = "FFmpeg Ready" if has_ffmpeg() else "FFmpeg NOT FOUND (place in bin/ or PATH)"
+        clips = len(self.project.timeline.clips)
+        fit_txt = Path(self.project.fit_path).name if self.project.fit_path else "No .fit"
+        self.statusBar().showMessage(
+            f"{ff_state}  |  Clips: {clips}  |  Duration: {self.project.timeline.total_duration():.1f}s  |  FIT: {fit_txt}"
+        )
+
+    # ------------------------------------------------------------------
+    # Media & Telemetry Import
+    # ------------------------------------------------------------------
+    def _import_paths(self, raw_paths: List[str]) -> None:
+        files = collect_video_files(raw_paths)
+        if not files:
+            QMessageBox.information(self, "Import Video", "No supported video files were found.")
+            return
+
+        groups = group_gopro_chapters(files)
+        added = 0
+        stitched_groups = 0
+        errors: List[str] = []
+
+        for grp in groups:
+            if grp.is_chapter_group:
+                stitched_groups += 1
+            for fpath in grp.files:
+                try:
+                    info = probe_video(fpath)
+                    clip = self.project.timeline.add_clip(
+                        info,
+                        transition_in="none",
+                        transition_duration=0.0,
+                        label=fpath.name,
+                    )
+                    added += 1
+                    self._schedule_thumbnails(clip.id, clip.source_path, info.duration)
+                except Exception as exc:
+                    logger.exception("Failed probing %s", fpath)
+                    errors.append(f"{fpath.name}: {exc}")
+
+        if added > 0:
+            if self.series is not None and len(self.project.timeline.clips) == added:
+                self.project.timeline.auto_sync_offset(self.series)
+                self.inspector.sync_from_models(
+                    self.project.active_layout,
+                    self.project.color_settings,
+                    self.project.export_settings,
+                    offset_s=self.project.timeline.telemetry_offset_s,
+                )
+            self._on_timeline_modified()
+            msg = f"Imported {added} clip(s)"
+            if stitched_groups:
+                msg += f" ({stitched_groups} GoPro chapter group(s) auto-stitched in order)"
+            self.statusBar().showMessage(msg, 6000)
+
+        if errors:
+            QMessageBox.warning(
+                self,
+                "Import Warnings",
+                "Some files could not be probed:\n" + "\n".join(errors[:5]),
+            )
+
+    def _schedule_thumbnails(self, clip_id: str, path: str, duration: float) -> None:
+        worker = ThumbnailWorker(clip_id=clip_id, video_path=path, duration_s=duration, count=4)
+        worker.signals.thumbnails_ready.connect(
+            self.timeline_widget.track_canvas.set_clip_thumbnails
+        )
+        self._thread_pool.start(worker)
+
+    def _on_import_videos(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Import GoPro / Action Videos",
+            "",
+            "Video Files (*.mp4 *.MP4 *.mov *.MOV *.mkv *.avi *.m4v);;All Files (*)",
+        )
+        if paths:
+            self._import_paths(paths)
+
+    def _on_import_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Import Video Folder (GoPro Chapter Stitch)")
+        if folder:
+            self._import_paths([folder])
+
+    def _on_import_pip(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Secondary Multi-Cam / PiP Clip",
+            "",
+            "Video Files (*.mp4 *.MP4 *.mov *.MOV *.mkv);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            info = probe_video(path)
+            pip = self.project.timeline.auto_align_pip(info)
+            self.timeline_widget.refresh()
+            self._request_preview_refresh()
+            self.statusBar().showMessage(
+                f"Loaded PiP clip '{Path(path).name}' (auto-offset {pip.timeline_offset_s:+.1f}s)",
+                5000,
+            )
+        except Exception as exc:
+            logger.exception("Failed loading PiP clip")
+            QMessageBox.critical(self, "PiP Import Error", str(exc))
+
+    def _on_import_fit(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Garmin / Wahoo Telemetry (.fit)", "", "FIT Activity (*.fit *.FIT)"
+        )
+        if not path:
+            return
+        self._load_fit_path(path, auto_sync=True)
+
+    def _load_fit_path(self, path: str, auto_sync: bool = True) -> None:
+        try:
+            series = parse_fit_file(path)
+        except Exception as exc:
+            logger.exception("Failed parsing FIT file %s", path)
+            QMessageBox.critical(self, "FIT Parse Error", str(exc))
+            return
+
+        self.series = series
+        self.project.fit_path = path
+        if auto_sync and self.project.timeline.clips:
+            self.project.timeline.auto_sync_offset(series)
+
+        self.preview_canvas.set_telemetry_series(series)
+        highlights = series.detect_highlights()
+        sensors_str = ", ".join(sorted(series.available_sensors)) or "none"
+        self.inspector.set_fit_status(
+            f"{Path(path).name} — {series.duration_s / 60:.1f} min | Sensors: {sensors_str} | {len(highlights)} highlight(s)"
+        )
+        self.inspector.sync_from_models(
+            self.project.active_layout,
+            self.project.color_settings,
+            self.project.export_settings,
+            offset_s=self.project.timeline.telemetry_offset_s,
+        )
+        self._refresh_highlights_and_overlays()
+        self._update_status_bar()
+
+    # ------------------------------------------------------------------
+    # Playback, Scrubbing & Off-Thread Preview
+    # ------------------------------------------------------------------
+    def _sample_at_playhead(self) -> Optional[TelemetrySample]:
+        if self.series is None:
+            return None
+        mapping = self.project.timeline.map_timeline_time(self._playhead)
+        if mapping is not None and mapping.source_utc is not None:
+            return self.series.sample_at_utc(
+                mapping.source_utc,
+                offset_s=self.project.timeline.telemetry_offset_s,
+                smoothing=self.project.active_layout.smoothing,
+            )
+        return self.series.sample_at(
+            self._playhead + self.project.timeline.telemetry_offset_s,
+            smoothing=self.project.active_layout.smoothing,
+        )
+
+    def _refresh_highlights_and_overlays(self) -> None:
+        projected = self.project.timeline.project_highlights(self.series)
+        self.timeline_widget.set_highlights(projected)
+        self.preview_canvas.refresh_overlays(self._sample_at_playhead())
+
+    def _request_preview_refresh(self) -> None:
+        self.preview_canvas.refresh_overlays(self._sample_at_playhead())
+        if self._transparent_preview or not self.project.timeline.clips:
+            self.preview_canvas.set_video_frames(None, None)
+            return
+
+        mapping = self.project.timeline.map_timeline_time(self._playhead)
+        if mapping is None:
+            return
+
+        pip_info = None
+        pip = self.project.timeline.pip_clip
+        if pip is not None and pip.enabled:
+            pip_t = pip.source_time_at(self._playhead)
+            if pip_t is not None:
+                pip_info = (pip, pip_t)
+
+        self._decode_req_id += 1
+        req_id = self._decode_req_id
+        pw, ph = self.preview_canvas.preview_size
+
+        worker = FrameDecodeWorker(
+            request_id=req_id,
+            video_path=mapping.clip.source_path,
+            source_time_s=mapping.source_time_s,
+            preview_w=pw,
+            preview_h=ph,
+            color_settings=self.project.color_settings,
+            pip_info=pip_info,
+        )
+        worker.signals.frame_ready.connect(self._on_preview_frame_ready)
+        self._thread_pool.start(worker)
+
+    def _on_preview_frame_ready(self, req_id: int, raw_img, graded_img) -> None:
+        # Discard stale frames when scrubbing rapidly
+        if req_id != self._decode_req_id:
+            return
+        self.preview_canvas.set_video_frames(raw_img, graded_img)
+
+    def _on_play_toggled(self, playing: bool) -> None:
+        if playing:
+            if self.project.timeline.total_duration() <= 0.0 and self.series is None:
+                self.timeline_widget.set_playing(False)
+                return
+            self._play_timer.start()
+        else:
+            self._play_timer.stop()
+
+    def _on_playback_tick(self) -> None:
+        total = self.project.timeline.total_duration()
+        if total <= 0.0 and self.series is not None:
+            total = self.series.duration_s
+        if total <= 0.0:
+            self._play_timer.stop()
+            self.timeline_widget.set_playing(False)
+            return
+
+        self._playhead += 0.1
+        if self._playhead >= total:
+            self._playhead = 0.0
+            self._play_timer.stop()
+            self.timeline_widget.set_playing(False)
+
+        self.timeline_widget.set_playhead(self._playhead)
+        self._request_preview_refresh()
+
+    def _on_playhead_changed(self, t: float) -> None:
+        self._playhead = t
+        self._request_preview_refresh()
+
+    # ------------------------------------------------------------------
+    # Inspector & Canvas Synchronization
+    # ------------------------------------------------------------------
+    def _on_timeline_modified(self) -> None:
+        total = self.project.timeline.total_duration()
+        self._playhead = max(0.0, min(self._playhead, total))
+        self.timeline_widget.set_playhead(self._playhead)
+        self.timeline_widget.refresh()
+        self._refresh_highlights_and_overlays()
+        self._request_preview_refresh()
+        self._update_status_bar()
+
+    def _on_auto_sync(self) -> None:
+        if self.series is None:
+            QMessageBox.information(self, "Auto-Sync", "Load a .fit file first.")
+            return
+        off = self.project.timeline.auto_sync_offset(self.series)
+        self.inspector.sync_from_models(
+            self.project.active_layout,
+            self.project.color_settings,
+            self.project.export_settings,
+            offset_s=off,
+        )
+        self._refresh_highlights_and_overlays()
+        self.statusBar().showMessage(f"Auto-sync applied (offset: {off:+.1f}s)", 4000)
+
+    def _on_offset_changed(self, value: float) -> None:
+        self.project.timeline.telemetry_offset_s = value
+        self._refresh_highlights_and_overlays()
+
+    def _on_layout_settings_changed(self) -> None:
+        self.project.sync_shared_layout_settings()
+        self.preview_canvas.refresh_overlays(self._sample_at_playhead())
+
+    def _on_gauge_visibility_changed(self) -> None:
+        self.preview_canvas.rebuild_gauges()
+
+    def _on_canvas_layout_changed(self) -> None:
+        self.inspector.set_selected_gauge(self.inspector._selected_gauge_kind)
+
+    def _on_gauge_selected(self, kind: str) -> None:
+        self.inspector.set_selected_gauge(kind)
+
+    def _on_canvas_before_after(self, checked: bool) -> None:
+        self.inspector.set_before_after_checked(checked)
+
+    def _on_color_settings_changed(self) -> None:
+        self._request_preview_refresh()
+
+    def _on_export_mode_changed(self, mode: str) -> None:
+        if mode == "9:16":
+            self.project.active_aspect = "9:16"
+            self._transparent_preview = False
+        elif mode == "16:9":
+            self.project.active_aspect = "16:9"
+            self._transparent_preview = False
+        else:
+            self._transparent_preview = True
+
+        self.project.sync_shared_layout_settings()
+        self.preview_canvas.set_layout(
+            self.project.active_layout, transparent_mode=self._transparent_preview
+        )
+        self.inspector.sync_from_models(
+            self.project.active_layout,
+            self.project.color_settings,
+            self.project.export_settings,
+            offset_s=self.project.timeline.telemetry_offset_s,
+        )
+        self._request_preview_refresh()
+
+    def _on_save_layout_json(self) -> None:
+        start_dir = str(get_user_presets_dir())
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Gauge Layout Preset",
+            str(Path(start_dir) / f"layout_{self.project.active_aspect.replace(':', 'x')}.json"),
+            "Layout JSON (*.json)",
+        )
+        if not path:
+            return
+        self.project.active_layout.save_json(path)
+        self.statusBar().showMessage(f"Saved gauge layout to {Path(path).name}", 4000)
+
+    def _on_load_layout_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load Gauge Layout Preset", str(get_user_presets_dir()), "Layout JSON (*.json)"
+        )
+        if not path:
+            return
+        try:
+            loaded = GaugeLayout.load_json(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Layout Load Error", str(exc))
+            return
+        if loaded.aspect_ratio == "9:16":
+            self.project.layout_9_16 = loaded
+            self.project.active_aspect = "9:16"
+        else:
+            self.project.layout_16_9 = loaded
+            self.project.active_aspect = "16:9"
+        self.preview_canvas.set_layout(
+            self.project.active_layout, transparent_mode=self._transparent_preview
+        )
+        self.inspector.sync_from_models(
+            self.project.active_layout,
+            self.project.color_settings,
+            self.project.export_settings,
+            offset_s=self.project.timeline.telemetry_offset_s,
+        )
+
+    def _on_reset_layout(self) -> None:
+        self._reset_aspect_layout(self.project.active_aspect)
+
+    def _reset_aspect_layout(self, aspect: str) -> None:
+        if aspect == "9:16":
+            self.project.layout_9_16 = GaugeLayout.default_9_16()
+        else:
+            self.project.layout_16_9 = GaugeLayout.default_16_9()
+        self.project.sync_shared_layout_settings()
+        self.preview_canvas.set_layout(
+            self.project.active_layout, transparent_mode=self._transparent_preview
+        )
+        self.inspector.sync_from_models(
+            self.project.active_layout,
+            self.project.color_settings,
+            self.project.export_settings,
+            offset_s=self.project.timeline.telemetry_offset_s,
+        )
+
+    # ------------------------------------------------------------------
+    # Export Execution
+    # ------------------------------------------------------------------
+    def _on_start_export(self, settings: ExportSettings) -> None:
+        if not has_ffmpeg():
+            QMessageBox.critical(
+                self,
+                "FFmpeg Missing",
+                "FFmpeg executable was not found in bin/ or system PATH.",
+            )
+            return
+
+        preset = settings.resolved_preset()
+        if preset.mode == "video" and not self.project.timeline.clips:
+            QMessageBox.warning(
+                self, "No Clips", "Import at least one video clip before exporting."
+            )
+            return
+
+        if preset.mode == "overlay_only" and self.project.timeline.total_duration() <= 0.0:
+            if self.series is not None:
+                settings.overlay_only_duration_s = min(self.series.duration_s, 300.0)
+            else:
+                settings.overlay_only_duration_s = 10.0
+
+        self.project.export_settings = settings
+        self.inspector.set_export_running(True)
+        self.inspector.set_export_status("Starting single-pass FFmpeg pipeline…", reset_bar=True)
+
+        self._export_thread = ExportThread(
+            timeline=self.project.timeline,
+            layout=self.project.active_layout,
+            color_settings=self.project.color_settings,
+            export_settings=settings,
+            series=self.series,
+        )
+        self._export_thread.progress_changed.connect(self._on_export_progress)
+        self._export_thread.export_finished.connect(self._on_export_finished)
+        self._export_thread.start()
+
+    def _on_cancel_export(self) -> None:
+        if self._export_thread is not None and self._export_thread.isRunning():
+            self._export_thread.cancel()
+            self.inspector.set_export_status("Cancelling export…")
+
+    def _on_export_progress(self, prog: ExportProgress) -> None:
+        self.inspector.update_export_progress(prog)
+
+    def _on_export_finished(self, result: ExportResult) -> None:
+        self.inspector.set_export_running(False)
+        if result.success:
+            note = " (used CPU libx264 fallback)" if result.used_cpu_fallback else ""
+            self.inspector.set_export_status(f"Done: {Path(result.output_path).name}{note}")
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Exported successfully using {result.encoder_used}{note}:\n{result.output_path}",
+            )
+        elif result.cancelled:
+            self.inspector.set_export_status("Export cancelled", reset_bar=True)
+        else:
+            self.inspector.set_export_status("Export failed — see Diagnostics → Open Logs Folder")
+            QMessageBox.critical(
+                self,
+                "Export Failed",
+                f"{result.error_message}\n\nDetails logged to app.log:\n{result.stderr_tail[-500:]}",
+            )
+
+    # ------------------------------------------------------------------
+    # Project Save / Load & Diagnostics
+    # ------------------------------------------------------------------
+    def _on_new_project(self) -> None:
+        self._play_timer.stop()
+        self.timeline_widget.set_playing(False)
+        self.project = StudioProject()
+        self.project_path = None
+        self.series = None
+        self._playhead = 0.0
+        self.timeline_widget.set_timeline(self.project.timeline)
+        self.preview_canvas.set_telemetry_series(None)
+        self.preview_canvas.set_layout(self.project.active_layout, transparent_mode=False)
+        self.preview_canvas.set_video_frames(None, None)
+        self.inspector.set_fit_status("No .fit telemetry loaded")
+        self.inspector.sync_from_models(
+            self.project.active_layout,
+            self.project.color_settings,
+            self.project.export_settings,
+            offset_s=0.0,
+        )
+        self._update_status_bar()
+
+    def _on_open_project(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open TelemetryStudio Project",
+            str(get_projects_dir()),
+            f"TelemetryStudio Project (*{PROJECT_EXT})",
+        )
+        if not path:
+            return
+        try:
+            loaded = StudioProject.load(path)
+        except Exception as exc:
+            logger.exception("Failed opening project %s", path)
+            QMessageBox.critical(self, "Project Open Error", str(exc))
+            return
+
+        self.project = loaded
+        self.project_path = Path(path)
+        self._playhead = 0.0
+        self.timeline_widget.set_timeline(self.project.timeline)
+        for clip in self.project.timeline.clips:
+            if Path(clip.source_path).is_file():
+                self._schedule_thumbnails(clip.id, clip.source_path, clip.media_info.duration)
+
+        if self.project.fit_path and Path(self.project.fit_path).is_file():
+            self._load_fit_path(self.project.fit_path, auto_sync=False)
+        else:
+            self.series = None
+            self.preview_canvas.set_telemetry_series(None)
+
+        self.preview_canvas.set_layout(self.project.active_layout, transparent_mode=False)
+        self.inspector.sync_from_models(
+            self.project.active_layout,
+            self.project.color_settings,
+            self.project.export_settings,
+            offset_s=self.project.timeline.telemetry_offset_s,
+        )
+        self._on_timeline_modified()
+
+    def _on_save_project(self) -> None:
+        if self.project_path is None:
+            self._on_save_project_as()
+            return
+        self.project.save(self.project_path)
+        self.statusBar().showMessage(f"Saved project to {self.project_path.name}", 4000)
+
+    def _on_save_project_as(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save TelemetryStudio Project",
+            str(get_projects_dir() / f"untitled{PROJECT_EXT}"),
+            f"TelemetryStudio Project (*{PROJECT_EXT})",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(PROJECT_EXT):
+            path += PROJECT_EXT
+        self.project_path = Path(path)
+        self.project.save(self.project_path)
+        self.statusBar().showMessage(f"Saved project to {self.project_path.name}", 4000)
+
+    def _on_open_logs_folder(self) -> None:
+        logs_dir = get_logs_dir()
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(logs_dir)))
+
+    def _on_show_diagnostics(self) -> None:
+        enc_lines = "\n".join(
+            f"  • {e.label} ({e.name})" for e in self._detected_encoders
+        ) or "  • (Probing…)"
+        QMessageBox.information(
+            self,
+            "Diagnostics",
+            f"TelemetryStudio v{APP_VERSION}\n\n"
+            f"FFmpeg: {get_ffmpeg_path()}\n"
+            f"FFprobe: {get_ffprobe_path()}\n"
+            f"Logs: {get_logs_dir()}\n\n"
+            f"Detected Encoders:\n{enc_lines}",
+        )
+
+    def closeEvent(self, event) -> None:
+        self._play_timer.stop()
+        if self._export_thread is not None and self._export_thread.isRunning():
+            self._export_thread.cancel()
+            self._export_thread.wait(3000)
+        if self._encoder_probe_thread is not None and self._encoder_probe_thread.isRunning():
+            self._encoder_probe_thread.wait(1500)
+        self._thread_pool.waitForDone(1500)
+        super().closeEvent(event)

@@ -1,0 +1,68 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller --onedir --windowed build specification for TelemetryStudio (Windows)."""
+
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+ROOT = Path(SPECPATH).resolve().parent
+
+datas = []
+binaries = []
+
+# Bundle .cube LUTs and read-only assets
+assets_luts = ROOT / "assets" / "luts"
+if assets_luts.is_dir():
+    datas.append((str(assets_luts), "assets/luts"))
+
+# Bundle ffmpeg.exe & ffprobe.exe from bin/ when present
+bin_dir = ROOT / "bin"
+for exe_name in ("ffmpeg.exe", "ffprobe.exe"):
+    exe_path = bin_dir / exe_name
+    if exe_path.is_file():
+        binaries.append((str(exe_path), "bin"))
+
+datas += collect_data_files("garmin_fit_sdk")
+hiddenimports = collect_submodules("garmin_fit_sdk")
+
+a = Analysis(
+    [str(ROOT / "main.py")],
+    pathex=[str(ROOT)],
+    binaries=binaries,
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=["tkinter", "matplotlib", "scipy", "IPython"],
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure, a.zipped_data)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="TelemetryStudio",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,  # --windowed: no console window on Windows
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name="TelemetryStudio",
+)
