@@ -26,14 +26,15 @@ pip install pytest
 pytest tests/
 ```
 
-## Building the Windows `.exe` Distribution
-1. Download Windows `ffmpeg.exe` and `ffprobe.exe` and place them in `bin/`.
-2. Run PowerShell from the repository root:
-   ```powershell
-   .\packaging\build.ps1
-   ```
-   This builds `dist\TelemetryStudio\TelemetryStudio.exe` (`--onedir --windowed`).
-3. Optional Inno Setup installer (`TelemetryStudioSetup.exe`):
-   ```powershell
-   .\packaging\build.ps1 -BuildInstaller
-   ```
+## Installing on Windows (Simplest — No Setup Needed)
+Every push to `main` automatically builds **`TelemetryStudioSetup.exe`** (with Python, PySide6, `garmin-fit-sdk`, LUTs, and `ffmpeg.exe`/`ffprobe.exe` already bundled) via GitHub Actions:
+1. Open the **Actions** tab on GitHub and click the latest **Build Windows Installer** run.
+2. Download the **`TelemetryStudio-Windows-Installer`** artifact and unzip **`TelemetryStudioSetup.exe`**.
+3. Run `TelemetryStudioSetup.exe` — it installs without requiring admin rights and creates a **TelemetryStudio** desktop icon by default.
+
+## Building Locally on Windows
+`packaging\build.ps1` automatically downloads Windows `ffmpeg.exe` and `ffprobe.exe` into `bin/` if they are not already present:
+```powershell
+.\packaging\build.ps1                           # Portable dist\TelemetryStudio\TelemetryStudio.exe
+.\packaging\build.ps1 -BuildInstaller -CreateZip  # Also builds TelemetryStudioSetup.exe & Portable ZIP
+```

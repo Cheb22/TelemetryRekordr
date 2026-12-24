@@ -14,6 +14,11 @@ assets_luts = ROOT / "assets" / "luts"
 if assets_luts.is_dir():
     datas.append((str(assets_luts), "assets/luts"))
 
+for icon_name in ("icon.ico", "icon.png"):
+    icon_file = ROOT / "assets" / icon_name
+    if icon_file.is_file():
+        datas.append((str(icon_file), "assets"))
+
 # Bundle ffmpeg.exe & ffprobe.exe from bin/ when present
 bin_dir = ROOT / "bin"
 for exe_name in ("ffmpeg.exe", "ffprobe.exe"):
@@ -23,6 +28,8 @@ for exe_name in ("ffmpeg.exe", "ffprobe.exe"):
 
 datas += collect_data_files("garmin_fit_sdk")
 hiddenimports = collect_submodules("garmin_fit_sdk")
+
+icon_ico = ROOT / "assets" / "icon.ico"
 
 a = Analysis(
     [str(ROOT / "main.py")],
@@ -45,6 +52,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name="TelemetryStudio",
+    icon=str(icon_ico) if icon_ico.is_file() else None,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

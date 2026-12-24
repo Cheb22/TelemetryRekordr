@@ -114,6 +114,17 @@ def get_luts_dir() -> Path:
     return get_assets_dir() / "luts"
 
 
+def get_icon_path() -> Optional[Path]:
+    """Locate the bundled application icon (``.ico`` on Windows, ``.png`` fallback)."""
+    assets = get_assets_dir()
+    names = ("icon.ico", "icon.png") if os.name == "nt" else ("icon.png", "icon.ico")
+    for name in names:
+        candidate = assets / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _resolve_binary(name: str) -> Optional[Path]:
     """Resolve an external binary (``ffmpeg`` or ``ffprobe``) from bundle or PATH."""
     exe_names = [f"{name}.exe", name] if os.name == "nt" else [name, f"{name}.exe"]

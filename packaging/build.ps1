@@ -1,43 +1,82 @@
 <#
 .SYNOPSIS
-    Builds a distributable Windows --onedir bundle of TelemetryStudio using PyInstaller.
+    Builds a distributable Windows --onedir bundle (and optional installer/ZIP) of TelemetryStudio.
 
 .DESCRIPTION
-    Prerequisites before building:
-      1. Python 3.11+ on PATH.
-      2. Download a Windows FFmpeg release build (e.g. Gyan.dev or BtbN essentials/full build)
-         and place BOTH executables into the repository's `bin/` folder:
-             .\bin\ffmpeg.exe
-             .\bin\ffprobe.exe
-         (If omitted, TelemetryStudio will fall back to ffmpeg.exe/ffprobe.exe on system PATH.)
-
-    Output:
-      dist\TelemetryStudio\TelemetryStudio.exe
+    Automatically downloads Windows FFmpeg essentials (ffmpeg.exe + ffprobe.exe) into `bin/`
+    if not already present (pass -SkipFFmpegDownload to opt out), installs Python dependencies,
+    runs PyInstaller (--onedir --windowed), and optionally builds:
+      - dist\TelemetryStudio-Windows-Portable.zip  (-CreateZip)
+      - dist\installer\TelemetryStudioSetup.exe    (-BuildInstaller)
 #>
 
 [CmdletBinding()]
 param(
     [switch]$SkipVenv,
-    [switch]$BuildInstaller
+    [switch]$SkipFFmpegDownload,
+    [switch]$BuildInstaller,
+    [switch]$CreateZip
 )
 
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 
 Write-Host "=== TelemetryStudio Windows Build ===" -ForegroundColor Cyan
 
-# Check bundled FFmpeg binaries
-$FfmpegExe  = Join-Path $RepoRoot "bin\ffmpeg.exe"
-$FfprobeExe = Join-Path $RepoRoot "bin\ffprobe.exe"
+# Ensure bin/ffmpeg.exe and bin/ffprobe.exe are present
+$BinDir     = Join-Path $RepoRoot "bin"
+$FfmpegExe  = Join-Path $BinDir "ffmpeg.exe"
+$FfprobeExe = Join-Path $BinDir "ffprobe.exe"
 
-if (-not (Test-Path $FfmpegExe) -or -not (Test-Path $FfprobeExe)) {
-    Write-Warning "bin\ffmpeg.exe and/or bin\ffprobe.exe were not found."
-    Write-Warning "For a fully self-contained .exe distribution, place ffmpeg.exe and ffprobe.exe in:"
-    Write-Warning "  $RepoRoot\bin\"
-    Write-Warning "Continuing build (runtime will fall back to system PATH if not bundled)..."
+if (-not (Test-Path $BinDir)) {
+    New-Item -ItemType Directory -Path $BinDir | Out-Null
+}
+
+if ((-not (Test-Path $FfmpegExe) -or -not (Test-Path $FfprobeExe)) -and -not $SkipFFmpegDownload) {
+    Write-Host "Downloading Windows FFmpeg release binaries into bin\..." -ForegroundColor Cyan
+    $TempZip = Join-Path $env:TEMP "telemetry_studio_ffmpeg.zip"
+    $TempExtract = Join-Path $env:TEMP "telemetry_studio_ffmpeg_extract"
+    if (Test-Path $TempExtract) { Remove-Item -Recurse -Force $TempExtract }
+
+    $Urls = @(
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+    )
+    $Downloaded = $false
+    foreach ($Url in $Urls) {
+        try {
+            Write-Host "  Fetching $Url ..."
+            Invoke-WebRequest -Uri $Url -OutFile $TempZip -UseBasicParsing
+            $Downloaded = $true
+            break
+        } catch {
+            Write-Warning "Failed to download from ${Url}: $_"
+        }
+    }
+
+    if (-not $Downloaded) {
+        throw "Could not download FFmpeg automatically. Place ffmpeg.exe and ffprobe.exe into bin\ manually."
+    }
+
+    Expand-Archive -Path $TempZip -DestinationPath $TempExtract -Force
+    $FoundFfmpeg  = Get-ChildItem -Path $TempExtract -Filter "ffmpeg.exe"  -Recurse | Select-Object -First 1
+    $FoundFfprobe = Get-ChildItem -Path $TempExtract -Filter "ffprobe.exe" -Recurse | Select-Object -First 1
+
+    if (-not $FoundFfmpeg -or -not $FoundFfprobe) {
+        throw "Downloaded FFmpeg archive did not contain both ffmpeg.exe and ffprobe.exe."
+    }
+
+    Copy-Item $FoundFfmpeg.FullName  -Destination $FfmpegExe  -Force
+    Copy-Item $FoundFfprobe.FullName -Destination $FfprobeExe -Force
+    Remove-Item -Force $TempZip -ErrorAction SilentlyContinue
+    Remove-Item -Recurse -Force $TempExtract -ErrorAction SilentlyContinue
+    Write-Host "Extracted ffmpeg.exe and ffprobe.exe into bin\" -ForegroundColor Green
+} elseif ((Test-Path $FfmpegExe) -and (Test-Path $FfprobeExe)) {
+    Write-Host "Using existing FFmpeg binaries in bin\" -ForegroundColor Green
 } else {
-    Write-Host "Found bundled FFmpeg binaries in bin\" -ForegroundColor Green
+    Write-Warning "Continuing without bundled FFmpeg (runtime will fall back to system PATH)."
 }
 
 $PythonExe = "python"
@@ -63,18 +102,33 @@ if (-not (Test-Path (Join-Path $DistDir "TelemetryStudio.exe"))) {
 
 Write-Host "Build succeeded: $DistDir\TelemetryStudio.exe" -ForegroundColor Green
 
+if ($CreateZip) {
+    $ZipPath = Join-Path $RepoRoot "dist\TelemetryStudio-Windows-Portable.zip"
+    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+    Write-Host "Creating portable ZIP archive at $ZipPath..." -ForegroundColor Cyan
+    Compress-Archive -Path "$DistDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
+    Write-Host "Portable ZIP created: $ZipPath" -ForegroundColor Green
+}
+
 if ($BuildInstaller) {
-    $Iscc = Get-Command iscc -ErrorAction SilentlyContinue
-    if (-not $Iscc) {
+    $IsccCmd = Get-Command iscc -ErrorAction SilentlyContinue
+    $IsccPath = $null
+    if ($IsccCmd) {
+        $IsccPath = $IsccCmd.Source
+    } else {
         $DefaultIscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
         if (Test-Path $DefaultIscc) {
-            $Iscc = $DefaultIscc
+            $IsccPath = $DefaultIscc
         }
     }
-    if (-not $Iscc) {
+    if (-not $IsccPath) {
         throw "Inno Setup Compiler (ISCC.exe) not found. Install Inno Setup 6 to build the installer."
     }
     Write-Host "Compiling Inno Setup installer..." -ForegroundColor Cyan
-    & $Iscc (Join-Path $RepoRoot "packaging\installer.iss")
-    Write-Host "Installer created in dist\installer\" -ForegroundColor Green
+    & $IsccPath (Join-Path $RepoRoot "packaging\installer.iss")
+    $SetupExe = Join-Path $RepoRoot "dist\installer\TelemetryStudioSetup.exe"
+    if (-not (Test-Path $SetupExe)) {
+        throw "Installer build failed: $SetupExe not found."
+    }
+    Write-Host "Installer created: $SetupExe" -ForegroundColor Green
 }
