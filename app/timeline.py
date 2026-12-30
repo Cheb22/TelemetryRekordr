@@ -189,6 +189,18 @@ class SourceTimeMapping:
 
 
 @dataclass(frozen=True)
+class TransitionBlend:
+    """Active transition state when timeline_time lies inside an xfade overlap."""
+
+    outgoing_clip: TimelineClip
+    outgoing_source_time_s: float
+    incoming_clip: TimelineClip
+    incoming_source_time_s: float
+    transition: str
+    progress: float  # 0.0 (all outgoing) .. 1.0 (all incoming)
+
+
+@dataclass(frozen=True)
 class TimelineHighlight:
     """Telemetry highlight projected onto the composite timeline."""
 
@@ -377,6 +389,37 @@ class Timeline:
             source_time_s=src_t,
             source_utc=src_utc,
         )
+
+    def transition_at(self, timeline_time: float) -> Optional[TransitionBlend]:
+        """Return active TransitionBlend if `timeline_time` falls inside a clip transition overlap."""
+        segs = self.segments()
+        if len(segs) < 2:
+            return None
+
+        for idx in range(1, len(segs)):
+            prev_seg = segs[idx - 1]
+            curr_seg = segs[idx]
+            eff = curr_seg.effective_transition_in
+            if eff <= 0.0 or curr_seg.clip.transition_in == "none":
+                continue
+            ov_start = curr_seg.timeline_start
+            ov_end = prev_seg.timeline_end
+            if ov_start <= timeline_time <= ov_end and ov_end > ov_start:
+                progress = max(0.0, min(1.0, (timeline_time - ov_start) / (ov_end - ov_start)))
+                out_src = prev_seg.clip.in_point + max(0.0, timeline_time - prev_seg.timeline_start) * prev_seg.clip.speed
+                in_src = curr_seg.clip.in_point + max(0.0, timeline_time - curr_seg.timeline_start) * curr_seg.clip.speed
+                assert prev_seg.clip.out_point is not None and curr_seg.clip.out_point is not None
+                out_src = max(prev_seg.clip.in_point, min(out_src, prev_seg.clip.out_point))
+                in_src = max(curr_seg.clip.in_point, min(in_src, curr_seg.clip.out_point))
+                return TransitionBlend(
+                    outgoing_clip=prev_seg.clip,
+                    outgoing_source_time_s=out_src,
+                    incoming_clip=curr_seg.clip,
+                    incoming_source_time_s=in_src,
+                    transition=curr_seg.clip.transition_in,
+                    progress=progress,
+                )
+        return None
 
     def map_source_utc_to_timeline(self, utc_timestamp: float) -> Optional[float]:
         """Project a telemetry UTC timestamp (accounting for telemetry_offset_s) onto timeline time."""

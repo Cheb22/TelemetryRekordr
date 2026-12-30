@@ -28,9 +28,11 @@ from PySide6.QtWidgets import (
 )
 
 from app.color_grader import COLOR_PRESETS, ColorGradeSettings
-from app.exporter import EXPORT_PRESETS, ExportProgress, ExportSettings
+from app.exporter import EXPORT_PRESETS, QUALITY_MODES, ExportProgress, ExportSettings
+from app.fit_parser import TelemetrySample, TelemetrySeries
 from app.gauge_layout import GAUGE_DISPLAY_NAMES, GAUGE_KINDS, GaugeLayout
 from app.paths import get_luts_dir, get_user_presets_dir
+from app.ui.sync_map_widget import SyncMapWidget
 from app.video_probe import EncoderProfile
 
 
@@ -40,6 +42,8 @@ class InspectorPanel(QTabWidget):
     fit_import_requested = Signal()
     auto_sync_requested = Signal()
     offset_changed = Signal(float)
+    sync_activity_time_selected = Signal(float)
+    sync_offset_nudge_requested = Signal(float)
     layout_settings_changed = Signal()
     gauge_visibility_changed = Signal()
     save_layout_requested = Signal()
@@ -50,6 +54,7 @@ class InspectorPanel(QTabWidget):
     before_after_requested = Signal(bool)
 
     export_mode_changed = Signal(str)  # "16:9", "9:16", "overlay_only"
+    export_config_changed = Signal()
     export_started = Signal(object)  # ExportSettings
     export_cancelled = Signal()
 
@@ -135,6 +140,12 @@ class InspectorPanel(QTabWidget):
         self._slider_offset.setValue(0)
         self._slider_offset.valueChanged.connect(self._on_offset_slider_changed)
         fit_layout.addWidget(self._slider_offset)
+
+        # Interactive GPS Corner / Landmark Sync Mini-Map
+        self.sync_map = SyncMapWidget(self)
+        self.sync_map.activity_time_selected.connect(self.sync_activity_time_selected.emit)
+        self.sync_map.offset_nudge_requested.connect(self.sync_offset_nudge_requested.emit)
+        fit_layout.addWidget(self.sync_map)
 
         vbox.addWidget(grp_fit)
 
@@ -375,7 +386,14 @@ class InspectorPanel(QTabWidget):
 
         self._combo_encoder = QComboBox()
         self._combo_encoder.addItem("Probing encoders…", "libx264")
+        self._combo_encoder.currentIndexChanged.connect(lambda _: self.export_config_changed.emit())
         form.addRow("Encoder:", self._combo_encoder)
+
+        self._combo_quality = QComboBox()
+        for qid, qlabel in QUALITY_MODES.items():
+            self._combo_quality.addItem(qlabel, qid)
+        self._combo_quality.currentIndexChanged.connect(lambda _: self.export_config_changed.emit())
+        form.addRow("Quality / Size:", self._combo_quality)
 
         self._combo_overlay_fps = QComboBox()
         for fps in (10, 15, 30):
@@ -390,6 +408,11 @@ class InspectorPanel(QTabWidget):
         self._chk_auto_fallback = QCheckBox("Auto fallback to libx264 on GPU error")
         self._chk_auto_fallback.setChecked(True)
         form.addRow("", self._chk_auto_fallback)
+
+        self._lbl_size_estimate = QLabel("Est. Size: Import a clip to calculate")
+        self._lbl_size_estimate.setWordWrap(True)
+        self._lbl_size_estimate.setStyleSheet("color: #38bdf8; font-size: 11px; font-weight: 600;")
+        form.addRow("File Size:", self._lbl_size_estimate)
 
         vbox.addWidget(grp_enc)
 
@@ -486,6 +509,9 @@ class InspectorPanel(QTabWidget):
 
             # Export tab
             self._edit_output.setText(export_settings.output_path or "")
+            q_idx = self._combo_quality.findData(export_settings.quality_mode)
+            if q_idx >= 0:
+                self._combo_quality.setCurrentIndex(q_idx)
             fps_idx = self._combo_overlay_fps.findData(export_settings.overlay_fps)
             if fps_idx >= 0:
                 self._combo_overlay_fps.setCurrentIndex(fps_idx)
@@ -496,6 +522,36 @@ class InspectorPanel(QTabWidget):
 
     def set_fit_status(self, text: str) -> None:
         self._lbl_fit_status.setText(text)
+
+    def set_sync_map_series(self, series: Optional[TelemetrySeries]) -> None:
+        self.sync_map.set_series(series)
+
+    def update_sync_map_sample(self, sample: Optional[TelemetrySample], units: str = "metric") -> None:
+        self.sync_map.set_current_sample(sample, units=units)
+
+    def set_offset_display(self, offset_s: float) -> None:
+        """Update offset spinbox & slider without emitting offset_changed."""
+        self._syncing = True
+        try:
+            self._spin_offset.setValue(offset_s)
+            self._slider_offset.setValue(max(-600, min(600, int(round(offset_s * 10)))))
+        finally:
+            self._syncing = False
+
+    def set_size_estimate_text(self, text: str) -> None:
+        self._lbl_size_estimate.setText(text)
+
+    def current_export_settings(self) -> ExportSettings:
+        pid = str(self._combo_preset.currentData() or "youtube_1080p60")
+        return ExportSettings(
+            output_path=self._edit_output.text().strip(),
+            preset_id=pid,
+            encoder_name=str(self._combo_encoder.currentData() or "libx264"),
+            quality_mode=str(self._combo_quality.currentData() or "match_source"),
+            overlay_fps=int(self._combo_overlay_fps.currentData() or 15),
+            use_hwaccel=self._chk_hwaccel.isChecked(),
+            auto_fallback_to_cpu=self._chk_auto_fallback.isChecked(),
+        )
 
     def set_selected_gauge(self, kind: str) -> None:
         self._selected_gauge_kind = kind
@@ -686,12 +742,14 @@ class InspectorPanel(QTabWidget):
         preset = EXPORT_PRESETS[pid]
         is_overlay = preset.mode == "overlay_only"
         self._combo_encoder.setEnabled(not is_overlay)
+        self._combo_quality.setEnabled(not is_overlay)
         self._chk_hwaccel.setEnabled(not is_overlay)
         current = self._edit_output.text().strip()
         if current:
             p = Path(current)
             if p.suffix.lower() != preset.container:
                 self._edit_output.setText(str(p.with_suffix(preset.container)))
+        self.export_config_changed.emit()
 
     def _on_pick_output(self) -> None:
         pid = str(self._combo_preset.currentData() or "youtube_1080p60")
@@ -713,13 +771,6 @@ class InspectorPanel(QTabWidget):
             if not out_path:
                 return
 
-        pid = str(self._combo_preset.currentData() or "youtube_1080p60")
-        settings = ExportSettings(
-            output_path=out_path,
-            preset_id=pid,
-            encoder_name=str(self._combo_encoder.currentData() or "libx264"),
-            overlay_fps=int(self._combo_overlay_fps.currentData() or 15),
-            use_hwaccel=self._chk_hwaccel.isChecked(),
-            auto_fallback_to_cpu=self._chk_auto_fallback.isChecked(),
-        )
+        settings = self.current_export_settings()
+        settings.output_path = out_path
         self.export_started.emit(settings)

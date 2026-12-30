@@ -49,6 +49,7 @@ class MediaInfo:
     creation_time: Optional[datetime] = None  # UTC
     rotation: int = 0
     file_size: int = 0
+    bit_rate: int = 0  # bits per second
 
     @property
     def creation_timestamp(self) -> Optional[float]:
@@ -58,6 +59,15 @@ class MediaInfo:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt.timestamp()
+
+    @property
+    def effective_bitrate_kbps(self) -> int:
+        """Return measured or file-size-derived bitrate in kbps (0 if unknown)."""
+        if self.bit_rate > 0:
+            return max(100, int(round(self.bit_rate / 1000.0)))
+        if self.file_size > 0 and self.duration > 0.1:
+            return max(100, int(round((self.file_size * 8.0) / self.duration / 1000.0)))
+        return 0
 
     def to_dict(self) -> dict:
         return {
@@ -72,6 +82,7 @@ class MediaInfo:
             "creation_time": self.creation_time.isoformat() if self.creation_time else None,
             "rotation": self.rotation,
             "file_size": self.file_size,
+            "bit_rate": self.bit_rate,
         }
 
     @classmethod
@@ -90,6 +101,7 @@ class MediaInfo:
             creation_time=ct,
             rotation=int(data.get("rotation", 0)),
             file_size=int(data.get("file_size", 0)),
+            bit_rate=int(data.get("bit_rate", 0)),
         )
 
 
@@ -246,6 +258,19 @@ def parse_ffprobe_json(payload: dict, path: str | Path) -> MediaInfo:
         except OSError:
             file_size = 0
 
+    bit_rate = 0
+    for cand in (video_stream.get("bit_rate"), fmt.get("bit_rate")):
+        if cand is not None:
+            try:
+                val = int(float(cand))
+                if val > 0:
+                    bit_rate = val
+                    break
+            except (ValueError, TypeError):
+                pass
+    if bit_rate == 0 and file_size > 0 and duration > 0.1:
+        bit_rate = int((file_size * 8.0) / duration)
+
     return MediaInfo(
         path=str(path),
         width=width,
@@ -258,6 +283,7 @@ def parse_ffprobe_json(payload: dict, path: str | Path) -> MediaInfo:
         creation_time=creation_time,
         rotation=rotation,
         file_size=file_size,
+        bit_rate=bit_rate,
     )
 
 
@@ -463,15 +489,27 @@ def get_encoder_profile(name: str) -> EncoderProfile:
 
 def build_encoder_args(
     encoder_name: str,
-    bitrate_kbps: int = 16000,
+    bitrate_kbps: int = 12000,
     maxrate_kbps: Optional[int] = None,
+    quality_mode: str = "match_source",
 ) -> List[str]:
     """Return vendor-appropriate FFmpeg encoder flags for the chosen encoder.
 
     Never emits NVENC-only flags for AMD/Intel/Apple/CPU encoders.
+    Supports `quality_mode` in ("match_source", "compact", "high") to keep file sizes predictable.
     """
     profile = get_encoder_profile(encoder_name)
-    maxrate = maxrate_kbps or int(bitrate_kbps * 1.4)
+    mode = (quality_mode or "match_source").strip().lower()
+    if mode == "compact":
+        cq_nv, gq_qsv, crf_264, crf_265, max_mult = 27, 27, 26, 28, 1.12
+    elif mode == "high":
+        cq_nv, gq_qsv, crf_264, crf_265, max_mult = 21, 21, 20, 22, 1.25
+    else:
+        # "match_source" / balanced default: crisp quality without bloating past source file size
+        cq_nv, gq_qsv, crf_264, crf_265, max_mult = 24, 24, 23, 25, 1.15
+
+    target_kbps = max(1000, int(bitrate_kbps))
+    maxrate = max(target_kbps, maxrate_kbps or int(round(target_kbps * max_mult)))
     bufsize = maxrate * 2
 
     if profile.vendor == "nvidia":
@@ -483,9 +521,9 @@ def build_encoder_args(
             "-rc",
             "vbr",
             "-cq",
-            "19",
+            str(cq_nv),
             "-b:v",
-            f"{bitrate_kbps}k",
+            f"{target_kbps}k",
             "-maxrate",
             f"{maxrate}k",
             "-bufsize",
@@ -504,9 +542,9 @@ def build_encoder_args(
             "-preset",
             "medium",
             "-global_quality",
-            "20",
+            str(gq_qsv),
             "-b:v",
-            f"{bitrate_kbps}k",
+            f"{target_kbps}k",
             "-maxrate",
             f"{maxrate}k",
             "-bufsize",
@@ -527,7 +565,7 @@ def build_encoder_args(
             "-rc",
             "vbr_peak",
             "-b:v",
-            f"{bitrate_kbps}k",
+            f"{target_kbps}k",
             "-maxrate",
             f"{maxrate}k",
             "-bufsize",
@@ -544,7 +582,7 @@ def build_encoder_args(
             "-c:v",
             profile.name,
             "-b:v",
-            f"{bitrate_kbps}k",
+            f"{target_kbps}k",
             "-maxrate",
             f"{maxrate}k",
             "-allow_sw",
@@ -556,7 +594,7 @@ def build_encoder_args(
             args.extend(["-tag:v", "hvc1"])
         return args
 
-    # Software CPU fallback: libx264 / libx265
+    # Software CPU fallback: libx264 / libx265 (CRF constrained by maxrate)
     if profile.name == "libx265":
         return [
             "-c:v",
@@ -564,7 +602,7 @@ def build_encoder_args(
             "-preset",
             "medium",
             "-crf",
-            "20",
+            str(crf_265),
             "-maxrate",
             f"{maxrate}k",
             "-bufsize",
@@ -581,7 +619,7 @@ def build_encoder_args(
         "-preset",
         "medium",
         "-crf",
-        "18",
+        str(crf_264),
         "-maxrate",
         f"{maxrate}k",
         "-bufsize",

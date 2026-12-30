@@ -1,4 +1,4 @@
-"""Background Qt worker threads and runnables for decoding, grading, thumbnails, and export."""
+"""Background Qt worker threads and runnables for streaming preview, scrubbing, grading, thumbnails, and export."""
 
 from __future__ import annotations
 
@@ -6,18 +6,20 @@ import hashlib
 import logging
 import os
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from PySide6.QtCore import QObject, QRunnable, QThread, Signal
-from PySide6.QtGui import QImage, QPainter
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QThread, Qt, Signal
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath
 
 from app.color_grader import ColorGradeSettings, apply_preview_grade_qimage
 from app.exporter import ExportProgress, ExportResult, ExportSettings, VideoExporter
 from app.fit_parser import TelemetrySeries
 from app.gauge_layout import GaugeLayout
 from app.paths import get_ffmpeg_path, get_thumbnail_cache_dir
-from app.timeline import PipClip, Timeline
+from app.timeline import PipClip, Timeline, TransitionBlend
 from app.video_probe import EncoderProfile, probe_available_encoders
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,10 @@ def _no_window_kwargs() -> dict:
     return {}
 
 
+def _even(n: int) -> int:
+    return max(2, (int(n) // 2) * 2)
+
+
 def decode_video_frame(
     video_path: str,
     timestamp_s: float,
@@ -38,9 +44,11 @@ def decode_video_frame(
     ffmpeg_bin: Optional[str] = None,
 ) -> Optional[QImage]:
     """Decode a single RGB24 video frame at <=720p via FFmpeg stdout pipe (no disk writes)."""
+    w = _even(target_w)
+    h = _even(target_h)
     vf_parts = [
-        f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase",
-        f"crop={target_w}:{target_h}",
+        f"scale={w}:{h}:force_original_aspect_ratio=increase",
+        f"crop={w}:{h}",
     ]
     if hflip:
         vf_parts.append("hflip")
@@ -64,24 +72,243 @@ def decode_video_frame(
         "rgb24",
         "pipe:1",
     ]
-    expected_bytes = target_w * target_h * 3
+    expected_bytes = w * h * 3
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
             check=False,
-            timeout=10,
+            timeout=12,
             **_no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.debug("Preview decode error for %s: %s", video_path, exc)
+        logger.warning("Preview decode error for %s: %s", video_path, exc)
         return None
 
     if proc.returncode != 0 or len(proc.stdout) < expected_bytes:
+        err = proc.stderr.decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        if err:
+            logger.warning("Preview frame decode failed (%s @ %.2fs): %s", Path(video_path).name, timestamp_s, err)
         return None
 
-    img = QImage(proc.stdout[:expected_bytes], target_w, target_h, target_w * 3, QImage.Format_RGB888)
+    img = QImage(proc.stdout[:expected_bytes], w, h, w * 3, QImage.Format_RGB888)
     return img.copy()
+
+
+def blend_transition_frames(
+    outgoing: QImage,
+    incoming: QImage,
+    transition: str,
+    progress: float,
+) -> QImage:
+    """Blend outgoing and incoming frames to preview clip transitions while scrubbing."""
+    p = max(0.0, min(1.0, float(progress)))
+    if p <= 0.001:
+        return outgoing.copy()
+    if p >= 0.999:
+        return incoming.copy()
+
+    w = outgoing.width()
+    h = outgoing.height()
+    result = QImage(w, h, QImage.Format_RGB888)
+    result.fill(QColor(0, 0, 0))
+
+    painter = QPainter(result)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+    if transition == "fadeblack":
+        if p < 0.5:
+            painter.setOpacity(1.0 - p * 2.0)
+            painter.drawImage(0, 0, outgoing)
+        else:
+            painter.setOpacity((p - 0.5) * 2.0)
+            painter.drawImage(0, 0, incoming)
+    elif transition in ("wipeleft", "smoothleft"):
+        split = int(round(w * (1.0 - p)))
+        painter.drawImage(QRectF(0, 0, split, h), outgoing, QRectF(0, 0, split, h))
+        painter.drawImage(QRectF(split, 0, w - split, h), incoming, QRectF(split, 0, w - split, h))
+    elif transition in ("wiperight", "smoothright"):
+        split = int(round(w * p))
+        painter.drawImage(QRectF(0, 0, split, h), incoming, QRectF(0, 0, split, h))
+        painter.drawImage(QRectF(split, 0, w - split, h), outgoing, QRectF(split, 0, w - split, h))
+    elif transition == "circleopen":
+        painter.drawImage(0, 0, outgoing)
+        max_r = ((w * 0.5) ** 2 + (h * 0.5) ** 2) ** 0.5
+        cur_r = max_r * p
+        clip_path = QPainterPath()
+        clip_path.addEllipse(QPointF(w * 0.5, h * 0.5), cur_r, cur_r)
+        painter.setClipPath(clip_path)
+        painter.drawImage(0, 0, incoming)
+    else:
+        # fade / dissolve default crossfade
+        painter.drawImage(0, 0, outgoing)
+        painter.setOpacity(p)
+        painter.drawImage(0, 0, incoming)
+
+    painter.end()
+    return result
+
+
+def build_preview_stream_command(
+    timeline: Timeline,
+    start_time_s: float,
+    width: int,
+    height: int,
+    fps: int = 24,
+    ffmpeg_bin: Optional[str] = None,
+) -> Tuple[List[str], int, int, float]:
+    """Build a fast instant-seek FFmpeg streaming preview command from `start_time_s`.
+
+    Uses `-ss` before `-i` on each clip so playback starts immediately even on large 4K GoPro files,
+    while preserving trims, per-clip speeds, real `xfade` transitions, and optional PiP.
+
+    Returns (cmd, stream_w, stream_h, remaining_duration_s).
+    """
+    w = _even(width)
+    h = _even(height)
+    target_fps = max(10, min(30, int(fps)))
+    segs = timeline.segments()
+    if not segs:
+        raise ValueError("Cannot stream preview: timeline has no clips.")
+
+    total_dur = timeline.total_duration()
+    start_t = max(0.0, min(float(start_time_s), max(0.0, total_dur - 0.05)))
+    remaining_dur = max(0.05, total_dur - start_t)
+
+    # Select clips still active after start_t
+    active = [seg for seg in segs if seg.timeline_end > start_t + 0.02]
+    if not active:
+        active = [segs[-1]]
+
+    cmd: List[str] = [
+        ffmpeg_bin or get_ffmpeg_path(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+    ]
+    filter_parts: List[str] = []
+    clip_rem_durs: List[float] = []
+
+    for idx, seg in enumerate(active):
+        clip = seg.clip
+        assert clip.out_point is not None
+        skip_out = max(0.0, start_t - seg.timeline_start)
+        src_start = clip.in_point + skip_out * clip.speed
+        src_start = max(clip.in_point, min(src_start, max(clip.in_point, clip.out_point - 0.05)))
+        src_dur = max(0.05, clip.out_point - src_start)
+        out_dur = src_dur / clip.speed
+        clip_rem_durs.append(out_dur)
+
+        # Fast keyframe seek before -i + read only the needed span
+        cmd.extend(["-ss", f"{src_start:.4f}", "-t", f"{src_dur:.4f}", "-i", clip.source_path])
+
+        v_chain = [
+            f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
+            f"scale={w}:{h}:force_original_aspect_ratio=increase",
+            f"crop={w}:{h}",
+            "setsar=1",
+            f"fps={target_fps}",
+            "settb=AVTB",
+            "format=yuv420p",
+        ]
+        filter_parts.append(f"[{idx}:v]{','.join(v_chain)}[v{idx}]")
+
+    next_input_idx = len(active)
+
+    # Optional PiP stream
+    pip_idx: Optional[int] = None
+    pip = timeline.pip_clip
+    if pip is not None and pip.enabled:
+        assert pip.out_point is not None
+        pip_timeline_start = pip.timeline_offset_s
+        pip_timeline_end = pip.timeline_offset_s + max(0.05, pip.out_point - pip.in_point)
+        if pip_timeline_end > start_t + 0.02:
+            rel_start = pip_timeline_start - start_t
+            pip_src_start = pip.in_point
+            pts_shift = rel_start
+            if pts_shift < 0.0:
+                pip_src_start += abs(pts_shift)
+                pts_shift = 0.0
+            pip_src_dur = max(0.05, pip.out_point - pip_src_start)
+            cmd.extend(["-ss", f"{pip_src_start:.4f}", "-t", f"{pip_src_dur:.4f}", "-i", pip.source_path])
+            pip_idx = next_input_idx
+            next_input_idx += 1
+
+    # Splice active clips with real FFmpeg xfade transitions
+    curr_v = "v0"
+    accum_dur = clip_rem_durs[0]
+
+    for idx in range(1, len(active)):
+        seg = active[idx]
+        next_v = f"vx{idx}"
+        rel_offset = max(0.0, seg.xfade_offset - start_t)
+        curr_dur = clip_rem_durs[idx]
+
+        if seg.effective_transition_in > 0.0 and seg.clip.transition_in != "none":
+            # Clamp overlap safely when starting near/inside a transition
+            ov_available = max(0.0, accum_dur - rel_offset)
+            eff_d = min(seg.effective_transition_in, ov_available, 0.45 * min(accum_dur, curr_dur))
+            if eff_d >= 0.05:
+                safe_off = max(0.0, min(rel_offset, accum_dur - eff_d))
+                filter_parts.append(
+                    f"[{curr_v}][v{idx}]xfade=transition={seg.clip.transition_in}"
+                    f":duration={eff_d:.4f}:offset={safe_off:.4f}[{next_v}]"
+                )
+                accum_dur = safe_off + curr_dur
+                curr_v = next_v
+                continue
+
+        filter_parts.append(f"[{curr_v}][v{idx}]concat=n=2:v=1:a=0[{next_v}]")
+        accum_dur += curr_dur
+        curr_v = next_v
+
+    # Composite optional PiP onto preview stream
+    if pip_idx is not None and pip is not None:
+        assert pip.out_point is not None
+        pw = max(32, _even(int(round(pip.width * w))))
+        ph = max(32, _even(int(round(pip.height * h))))
+        px = max(0, min(w - pw, int(round(pip.x * w))))
+        py = max(0, min(h - ph, int(round(pip.y * h))))
+
+        rel_start = pip.timeline_offset_s - start_t
+        pts_shift = max(0.0, rel_start)
+        pip_src_start = pip.in_point + (abs(rel_start) if rel_start < 0.0 else 0.0)
+        pip_span = max(0.05, pip.out_point - pip_src_start)
+
+        pip_chain = [
+            f"setpts=PTS-STARTPTS+{pts_shift:.4f}/TB",
+            f"scale={pw}:{ph}:force_original_aspect_ratio=increase",
+            f"crop={pw}:{ph}",
+            f"fps={target_fps}",
+        ]
+        if pip.horizontal_flip:
+            pip_chain.append("hflip")
+        if pip.opacity < 0.999:
+            pip_chain.append(f"format=rgba,colorchannelmixer=aa={pip.opacity:.3f}")
+        else:
+            pip_chain.append("format=yuva420p")
+
+        filter_parts.append(f"[{pip_idx}:v]{','.join(pip_chain)}[v_pip]")
+        filter_parts.append(
+            f"[{curr_v}][v_pip]overlay=x={px}:y={py}:eof_action=pass"
+            f":enable='between(t,{pts_shift:.4f},{pts_shift + pip_span:.4f})'[v_with_pip]"
+        )
+        curr_v = "v_with_pip"
+
+    cmd.extend(["-filter_complex", ";".join(filter_parts)])
+    cmd.extend(
+        [
+            "-map",
+            f"[{curr_v}]",
+            "-an",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+    )
+    return (cmd, w, h, remaining_dur)
 
 
 class FrameDecodeSignals(QObject):
@@ -89,7 +316,7 @@ class FrameDecodeSignals(QObject):
 
 
 class FrameDecodeWorker(QRunnable):
-    """Off-thread 720p-capped frame decoder + live preview colour grader."""
+    """Off-thread 720p-capped frame decoder with live transition preview and colour grading."""
 
     def __init__(
         self,
@@ -100,6 +327,7 @@ class FrameDecodeWorker(QRunnable):
         preview_h: int,
         color_settings: ColorGradeSettings,
         pip_info: Optional[Tuple[PipClip, float]] = None,
+        transition_blend: Optional[TransitionBlend] = None,
     ) -> None:
         super().__init__()
         self.setAutoDelete(True)
@@ -107,18 +335,41 @@ class FrameDecodeWorker(QRunnable):
         self.request_id = request_id
         self.video_path = video_path
         self.source_time_s = source_time_s
-        self.preview_w = preview_w
-        self.preview_h = preview_h
+        self.preview_w = _even(preview_w)
+        self.preview_h = _even(preview_h)
         self.color_settings = ColorGradeSettings.from_dict(color_settings.to_dict())
         self.pip_info = pip_info
+        self.transition_blend = transition_blend
 
     def run(self) -> None:
-        raw_img = decode_video_frame(
-            self.video_path,
-            self.source_time_s,
-            self.preview_w,
-            self.preview_h,
-        )
+        raw_img: Optional[QImage] = None
+
+        if self.transition_blend is not None:
+            tb = self.transition_blend
+            img_out = decode_video_frame(
+                tb.outgoing_clip.source_path,
+                tb.outgoing_source_time_s,
+                self.preview_w,
+                self.preview_h,
+            )
+            img_in = decode_video_frame(
+                tb.incoming_clip.source_path,
+                tb.incoming_source_time_s,
+                self.preview_w,
+                self.preview_h,
+            )
+            if img_out is not None and img_in is not None:
+                raw_img = blend_transition_frames(img_out, img_in, tb.transition, tb.progress)
+            else:
+                raw_img = img_in or img_out
+        else:
+            raw_img = decode_video_frame(
+                self.video_path,
+                self.source_time_s,
+                self.preview_w,
+                self.preview_h,
+            )
+
         if raw_img is None:
             self.signals.frame_ready.emit(self.request_id, None, None)
             return
@@ -128,8 +379,8 @@ class FrameDecodeWorker(QRunnable):
         # Composite optional PiP preview onto both raw & graded copies
         if self.pip_info is not None:
             pip_clip, pip_src_t = self.pip_info
-            pw = max(32, (int(round(pip_clip.width * self.preview_w)) // 2) * 2)
-            ph = max(32, (int(round(pip_clip.height * self.preview_h)) // 2) * 2)
+            pw = max(32, _even(int(round(pip_clip.width * self.preview_w))))
+            ph = max(32, _even(int(round(pip_clip.height * self.preview_h))))
             pip_img = decode_video_frame(
                 pip_clip.source_path,
                 pip_src_t,
@@ -147,6 +398,171 @@ class FrameDecodeWorker(QRunnable):
                     painter.end()
 
         self.signals.frame_ready.emit(self.request_id, raw_img, graded)
+
+
+class PreviewStreamThread(QThread):
+    """Continuous real-time FFmpeg preview player showing clips, speeds, transitions, PiP, and grading."""
+
+    frame_ready = Signal(float, object, object)  # (timeline_time_s, raw_qimage, graded_qimage)
+    playback_ended = Signal()
+    playback_error = Signal(str)
+
+    def __init__(
+        self,
+        timeline: Timeline,
+        start_time_s: float,
+        preview_w: int,
+        preview_h: int,
+        color_settings: ColorGradeSettings,
+        fps: int = 24,
+        ffmpeg_bin: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._timeline = Timeline.from_dict(timeline.to_dict())
+        self._start_time_s = float(start_time_s)
+        # Keep streaming preview crisp yet fast enough for smooth 4K GoPro playback
+        scale_cap = 640 if preview_w >= preview_h else 360
+        if preview_w > scale_cap:
+            ratio = scale_cap / float(preview_w)
+            self._stream_w = _even(scale_cap)
+            self._stream_h = _even(int(round(preview_h * ratio)))
+        else:
+            self._stream_w = _even(preview_w)
+            self._stream_h = _even(preview_h)
+        self._fps = max(12, min(30, int(fps)))
+        self._ffmpeg_bin = ffmpeg_bin or get_ffmpeg_path()
+
+        self._color_lock = threading.Lock()
+        self._color = ColorGradeSettings.from_dict(color_settings.to_dict())
+
+        self._stop_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+
+    def update_color_settings(self, color_settings: ColorGradeSettings) -> None:
+        """Live-update grading parameters without restarting playback."""
+        with self._color_lock:
+            self._color = ColorGradeSettings.from_dict(color_settings.to_dict())
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._proc_lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
+
+    def _read_exact(self, stream, nbytes: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < nbytes and not self._stop_event.is_set():
+            chunk = stream.read(nbytes - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf) if len(buf) == nbytes else None
+
+    def run(self) -> None:
+        try:
+            cmd, w, h, _ = build_preview_stream_command(
+                timeline=self._timeline,
+                start_time_s=self._start_time_s,
+                width=self._stream_w,
+                height=self._stream_h,
+                fps=self._fps,
+                ffmpeg_bin=self._ffmpeg_bin,
+            )
+        except Exception as exc:
+            self.playback_error.emit(str(exc))
+            return
+
+        logger.debug("Starting preview playback stream: %s", " ".join(cmd))
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=w * h * 3 * 2,
+                **_no_window_kwargs(),
+            )
+        except OSError as exc:
+            self.playback_error.emit(f"Could not start FFmpeg preview: {exc}")
+            return
+
+        with self._proc_lock:
+            self._proc = proc
+
+        frame_bytes = w * h * 3
+        frame_idx = 0
+        start_wall = time.monotonic()
+        total_dur = self._timeline.total_duration()
+
+        try:
+            assert proc.stdout is not None
+            while not self._stop_event.is_set():
+                raw = self._read_exact(proc.stdout, frame_bytes)
+                if raw is None:
+                    break
+
+                # Real-time pacing anchored to first decoded frame
+                if frame_idx == 0:
+                    start_wall = time.monotonic()
+                else:
+                    target_wall = start_wall + (frame_idx / float(self._fps))
+                    sleep_s = target_wall - time.monotonic()
+                    if sleep_s > 0.002:
+                        # Wake early if stop() is called
+                        if self._stop_event.wait(timeout=min(sleep_s, 0.25)):
+                            break
+
+                timeline_t = min(total_dur, self._start_time_s + (frame_idx / float(self._fps)))
+                raw_img = QImage(raw, w, h, w * 3, QImage.Format_RGB888).copy()
+
+                with self._color_lock:
+                    cur_color = self._color
+                graded_img = apply_preview_grade_qimage(raw_img, cur_color)
+
+                if not self._stop_event.is_set():
+                    self.frame_ready.emit(timeline_t, raw_img, graded_img)
+                frame_idx += 1
+        finally:
+            stderr_text = ""
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            if proc.stderr:
+                try:
+                    stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+            with self._proc_lock:
+                self._proc = None
+
+        if not self._stop_event.is_set():
+            if frame_idx == 0 and stderr_text:
+                logger.warning("Preview stream produced 0 frames: %s", stderr_text)
+                self.playback_error.emit(stderr_text[-400:])
+            else:
+                self.playback_ended.emit()
 
 
 class ThumbnailSignals(QObject):

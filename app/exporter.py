@@ -25,8 +25,15 @@ from app.video_probe import build_encoder_args, get_encoder_profile
 
 logger = logging.getLogger(__name__)
 
-_TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+_TIME_RE = re.compile(r"(?:out_time|time)=\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_OUT_TIME_US_RE = re.compile(r"out_time_(?:us|ms)=\s*(-?\d+)")
 _SPEED_RE = re.compile(r"speed=\s*([0-9.]+)x")
+
+QUALITY_MODES: Dict[str, str] = {
+    "match_source": "Balanced (Match Source Size)",
+    "compact": "Compact (~65% Smaller File)",
+    "high": "High Quality (YouTube Master)",
+}
 
 
 @dataclass(frozen=True)
@@ -43,16 +50,29 @@ class ExportPreset:
     mode: str  # "video" or "overlay_only"
     container: str  # ".mp4", ".webm", ".mov"
     overlay_codec: Optional[str] = None  # "vp9_alpha" or "prores_4444"
+    match_source_format: bool = False
 
 
 EXPORT_PRESETS: Dict[str, ExportPreset] = {
+    "match_source_16_9": ExportPreset(
+        id="match_source_16_9",
+        name="Match Source Resolution & FPS (16:9)",
+        width=1920,
+        height=1080,
+        fps=60,
+        bitrate_kbps=24000,
+        aspect_ratio="16:9",
+        mode="video",
+        container=".mp4",
+        match_source_format=True,
+    ),
     "youtube_1080p60": ExportPreset(
         id="youtube_1080p60",
         name="YouTube 1080p60 (16:9)",
         width=1920,
         height=1080,
         fps=60,
-        bitrate_kbps=16000,
+        bitrate_kbps=12000,
         aspect_ratio="16:9",
         mode="video",
         container=".mp4",
@@ -63,7 +83,7 @@ EXPORT_PRESETS: Dict[str, ExportPreset] = {
         width=2560,
         height=1440,
         fps=60,
-        bitrate_kbps=28000,
+        bitrate_kbps=22000,
         aspect_ratio="16:9",
         mode="video",
         container=".mp4",
@@ -74,7 +94,7 @@ EXPORT_PRESETS: Dict[str, ExportPreset] = {
         width=3840,
         height=2160,
         fps=60,
-        bitrate_kbps=48000,
+        bitrate_kbps=36000,
         aspect_ratio="16:9",
         mode="video",
         container=".mp4",
@@ -85,7 +105,7 @@ EXPORT_PRESETS: Dict[str, ExportPreset] = {
         width=1920,
         height=1080,
         fps=30,
-        bitrate_kbps=10000,
+        bitrate_kbps=8000,
         aspect_ratio="16:9",
         mode="video",
         container=".mp4",
@@ -96,7 +116,7 @@ EXPORT_PRESETS: Dict[str, ExportPreset] = {
         width=1080,
         height=1920,
         fps=60,
-        bitrate_kbps=16000,
+        bitrate_kbps=12000,
         aspect_ratio="9:16",
         mode="video",
         container=".mp4",
@@ -107,7 +127,7 @@ EXPORT_PRESETS: Dict[str, ExportPreset] = {
         width=1080,
         height=1920,
         fps=30,
-        bitrate_kbps=12000,
+        bitrate_kbps=8000,
         aspect_ratio="9:16",
         mode="video",
         container=".mp4",
@@ -118,7 +138,7 @@ EXPORT_PRESETS: Dict[str, ExportPreset] = {
         width=1920,
         height=1080,
         fps=30,
-        bitrate_kbps=8000,
+        bitrate_kbps=6000,
         aspect_ratio="16:9",
         mode="overlay_only",
         container=".webm",
@@ -146,6 +166,7 @@ class ExportSettings:
     output_path: str
     preset_id: str = "youtube_1080p60"
     encoder_name: str = "libx264"
+    quality_mode: str = "match_source"  # "match_source", "compact", "high"
     overlay_fps: int = 15  # 10, 15, or 30
     use_hwaccel: bool = True
     auto_fallback_to_cpu: bool = True
@@ -159,20 +180,32 @@ class ExportSettings:
             raise ValueError(f"Unknown export preset: {self.preset_id}")
         return EXPORT_PRESETS[self.preset_id]
 
-    def resolved_dimensions(self, layout: Optional[GaugeLayout] = None) -> Tuple[int, int]:
+    def resolved_dimensions(
+        self,
+        layout: Optional[GaugeLayout] = None,
+        timeline: Optional[Timeline] = None,
+    ) -> Tuple[int, int]:
         preset = self.resolved_preset()
         if self.custom_width and self.custom_height:
             return (self.custom_width, self.custom_height)
+        if preset.match_source_format and timeline is not None and timeline.clips:
+            m = timeline.clips[0].media_info
+            if m.width >= 320 and m.height >= 240:
+                return ((m.width // 2) * 2, (m.height // 2) * 2)
         if preset.mode == "overlay_only" and layout and layout.aspect_ratio == "9:16":
             return (1080, 1920)
         return (preset.width, preset.height)
 
-    def resolved_fps(self) -> int:
+    def resolved_fps(self, timeline: Optional[Timeline] = None) -> int:
         preset = self.resolved_preset()
         if self.custom_fps:
             return max(1, int(self.custom_fps))
         if preset.mode == "overlay_only":
             return max(1, int(self.overlay_fps))
+        if preset.match_source_format and timeline is not None and timeline.clips:
+            src_fps = timeline.clips[0].media_info.fps
+            if src_fps > 1.0:
+                return max(15, min(120, int(round(src_fps))))
         return preset.fps
 
     def to_dict(self) -> dict:
@@ -180,6 +213,7 @@ class ExportSettings:
             "output_path": self.output_path,
             "preset_id": self.preset_id,
             "encoder_name": self.encoder_name,
+            "quality_mode": self.quality_mode,
             "overlay_fps": self.overlay_fps,
             "use_hwaccel": self.use_hwaccel,
             "auto_fallback_to_cpu": self.auto_fallback_to_cpu,
@@ -191,6 +225,7 @@ class ExportSettings:
             output_path=str(data.get("output_path", "")),
             preset_id=str(data.get("preset_id", "youtube_1080p60")),
             encoder_name=str(data.get("encoder_name", "libx264")),
+            quality_mode=str(data.get("quality_mode", "match_source")),
             overlay_fps=int(data.get("overlay_fps", 15)),
             use_hwaccel=bool(data.get("use_hwaccel", True)),
             auto_fallback_to_cpu=bool(data.get("auto_fallback_to_cpu", True)),
@@ -207,6 +242,7 @@ class ExportProgress:
     total_duration_s: float
     speed_x: float
     status_text: str
+    eta_s: Optional[float] = None
 
 
 @dataclass
@@ -220,6 +256,109 @@ class ExportResult:
     cancelled: bool = False
     error_message: str = ""
     stderr_tail: str = ""
+
+
+def compute_source_bitrate_kbps(timeline: Timeline) -> int:
+    """Compute duration-weighted average source bitrate in kbps across timeline clips."""
+    if not timeline.clips:
+        return 0
+    total_weight = 0.0
+    weighted_sum = 0.0
+    for clip in timeline.clips:
+        kbps = clip.media_info.effective_bitrate_kbps
+        if kbps > 0:
+            w = max(0.1, clip.output_duration)
+            weighted_sum += kbps * w
+            total_weight += w
+    if total_weight <= 0.0:
+        return 0
+    return int(round(weighted_sum / total_weight))
+
+
+def compute_target_bitrate_kbps(
+    timeline: Timeline,
+    export_settings: ExportSettings,
+    width: int,
+    height: int,
+    fps: int,
+) -> int:
+    """Compute a source-aware, codec-aware video bitrate in kbps so exports don't bloat file sizes."""
+    preset = export_settings.resolved_preset()
+    profile = get_encoder_profile(export_settings.encoder_name)
+    mode = (export_settings.quality_mode or "match_source").strip().lower()
+
+    # Baseline ceiling from resolution & fps (or preset bitrate)
+    if preset.match_source_format:
+        pixels = max(1, width * height)
+        # Sensible H.264 ceiling proportional to pixel throughput (~12 Mbps @ 1080p60, ~36 Mbps @ 4K60)
+        pixel_ratio = pixels / float(1920 * 1080)
+        fps_ratio = max(0.5, min(2.0, fps / 60.0))
+        preset_kbps = int(round(12000 * (pixel_ratio ** 0.80) * (fps_ratio ** 0.65)))
+        preset_kbps = max(4000, min(42000, preset_kbps))
+    else:
+        preset_kbps = max(2000, preset.bitrate_kbps)
+
+    source_kbps = compute_source_bitrate_kbps(timeline)
+
+    if mode == "high":
+        target = preset_kbps
+    else:
+        if source_kbps > 0 and timeline.clips:
+            # Scale source bitrate proportionally if user is changing resolution or fps
+            src0 = timeline.clips[0].media_info
+            src_pixels = max(1, src0.width * src0.height)
+            out_pixels = max(1, width * height)
+            scale_factor = (out_pixels / float(src_pixels)) ** 0.70
+            src_fps = max(15.0, src0.fps or 30.0)
+            fps_factor = (max(15.0, float(fps)) / src_fps) ** 0.50
+            scaled_source = int(round(source_kbps * scale_factor * fps_factor * 0.88))
+            # Never exceed ~92% of source bitrate (at same res/fps) or the preset ceiling
+            target = min(preset_kbps, max(2500, scaled_source))
+        else:
+            target = int(round(preset_kbps * 0.85))
+
+        if mode == "compact":
+            target = int(round(target * 0.65))
+
+    # HEVC achieves equivalent visual quality at ~70-75% of H.264 bitrate
+    if profile.codec_family == "hevc":
+        target = int(round(target * 0.72))
+
+    return max(1500, target)
+
+
+def estimate_export_size_mb(
+    timeline: Timeline,
+    export_settings: ExportSettings,
+    layout: Optional[GaugeLayout] = None,
+) -> Tuple[float, float, int]:
+    """Return (source_size_mb, estimated_export_mb, target_video_kbps)."""
+    total_dur = timeline.total_duration()
+    source_bytes = 0.0
+    for clip in timeline.clips:
+        if clip.media_info.file_size > 0 and clip.media_info.duration > 0.1:
+            frac = min(1.0, clip.source_duration / clip.media_info.duration)
+            source_bytes += clip.media_info.file_size * frac
+    source_mb = source_bytes / (1024.0 * 1024.0)
+
+    if total_dur <= 0.0:
+        return (source_mb, 0.0, 0)
+
+    preset = export_settings.resolved_preset()
+    width, height = export_settings.resolved_dimensions(layout, timeline)
+    fps = export_settings.resolved_fps(timeline)
+
+    if preset.mode == "overlay_only":
+        vid_kbps = preset.bitrate_kbps if preset.bitrate_kbps > 0 else 18000
+        audio_kbps = 0
+    else:
+        vid_kbps = compute_target_bitrate_kbps(timeline, export_settings, width, height, fps)
+        any_audio = any(c.media_info.has_audio for c in timeline.clips)
+        audio_kbps = 192 if any_audio else 0
+
+    est_bytes = ((vid_kbps + audio_kbps) * 1000.0 / 8.0) * total_dur
+    est_mb = est_bytes / (1024.0 * 1024.0)
+    return (source_mb, est_mb, vid_kbps)
 
 
 def build_atempo_chain(speed: float) -> str:
@@ -260,8 +399,8 @@ def build_ffmpeg_command(
     Returns (cmd_args, width, height, total_duration_s).
     """
     preset = export_settings.resolved_preset()
-    width, height = export_settings.resolved_dimensions(layout)
-    target_fps = export_settings.resolved_fps()
+    width, height = export_settings.resolved_dimensions(layout, timeline)
+    target_fps = export_settings.resolved_fps(timeline)
     overlay_fps = max(1, int(export_settings.overlay_fps))
     ffmpeg = ffmpeg_bin or get_ffmpeg_path()
 
@@ -274,6 +413,10 @@ def build_ffmpeg_command(
             ffmpeg,
             "-y",
             "-hide_banner",
+            "-progress",
+            "pipe:2",
+            "-stats_period",
+            "0.25",
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -310,7 +453,7 @@ def build_ffmpeg_command(
                     "-auto-alt-ref",
                     "0",
                     "-crf",
-                    "24",
+                    "26",
                     "-b:v",
                     "0",
                     "-deadline",
@@ -330,7 +473,15 @@ def build_ffmpeg_command(
     total_dur = timeline.total_duration()
     any_audio = any(seg.clip.media_info.has_audio for seg in segs)
 
-    cmd = [ffmpeg, "-y", "-hide_banner"]
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-progress",
+        "pipe:2",
+        "-stats_period",
+        "0.25",
+    ]
     filter_parts: List[str] = []
 
     # 1. Add primary clip inputs
@@ -497,11 +648,18 @@ def build_ffmpeg_command(
     else:
         cmd.append("-an")
 
-    # 10. Dynamic vendor-specific video encoder args
-    cmd.extend(build_encoder_args(export_settings.encoder_name, bitrate_kbps=preset.bitrate_kbps))
+    # 10. Dynamic vendor-specific video encoder args with source-aware bitrate sizing
+    target_kbps = compute_target_bitrate_kbps(timeline, export_settings, width, height, target_fps)
+    cmd.extend(
+        build_encoder_args(
+            export_settings.encoder_name,
+            bitrate_kbps=target_kbps,
+            quality_mode=export_settings.quality_mode,
+        )
+    )
 
     if any_audio:
-        cmd.extend(["-c:a", "aac", "-b:a", "320k", "-ar", "48000"])
+        cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
 
     if export_settings.output_path.lower().endswith(".mp4"):
         cmd.extend(["-movflags", "+faststart"])
@@ -510,12 +668,47 @@ def build_ffmpeg_command(
     return (cmd, width, height, total_dur)
 
 
-def _parse_ffmpeg_time_seconds(line: str) -> Optional[float]:
-    m = _TIME_RE.search(line)
-    if not m:
-        return None
-    h, mn, sec = int(m.group(1)), int(m.group(2)), float(m.group(3))
-    return h * 3600.0 + mn * 60.0 + sec
+def parse_ffmpeg_progress_line(line: str) -> Tuple[Optional[float], Optional[float]]:
+    """Parse encoded seconds and speed multiplier from either FFmpeg -progress or stats lines.
+
+    Handles both `out_time_us=...` / `out_time_ms=...` / `out_time=HH:MM:SS.xx`
+    and classic `frame=... time=HH:MM:SS.xx speed=1.5x` lines.
+    """
+    enc_t: Optional[float] = None
+    speed_x: Optional[float] = None
+
+    m_us = _OUT_TIME_US_RE.search(line)
+    if m_us:
+        raw_us = int(m_us.group(1))
+        if raw_us >= 0:
+            enc_t = raw_us / 1_000_000.0
+
+    if enc_t is None:
+        m_t = _TIME_RE.search(line)
+        if m_t:
+            h, mn, sec = int(m_t.group(1)), int(m_t.group(2)), float(m_t.group(3))
+            enc_t = h * 3600.0 + mn * 60.0 + sec
+
+    m_s = _SPEED_RE.search(line)
+    if m_s:
+        try:
+            speed_x = float(m_s.group(1))
+        except ValueError:
+            speed_x = None
+
+    return (enc_t, speed_x)
+
+
+def _format_eta(seconds: Optional[float]) -> str:
+    if seconds is None or not math.isfinite(seconds) or seconds < 0.0:
+        return ""
+    s = int(round(seconds))
+    h = s // 3600
+    m = (s % 3600) // 60
+    sec = s % 60
+    if h > 0:
+        return f"{h:d}:{m:02d}:{sec:02d}"
+    return f"{m:02d}:{sec:02d}"
 
 
 class VideoExporter:
@@ -609,31 +802,79 @@ class VideoExporter:
         stderr_done = threading.Event()
 
         def _stderr_reader() -> None:
+            """Read stderr in raw chunks splitting on both CR and LF for live FFmpeg progress."""
             assert proc.stderr is not None
-            try:
-                for raw in iter(proc.stderr.readline, b""):
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
+            buf = b""
+            last_speed = 0.0
+            last_enc_t = 0.0
+            last_emit_wall = 0.0
+
+            def _handle_line(line: str) -> None:
+                nonlocal last_speed, last_enc_t, last_emit_wall
+                if not line:
+                    return
+                # Keep non-progress diagnostic lines for error reporting
+                if not line.startswith(
+                    ("frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time", "dup_frames=", "drop_frames=", "speed=", "progress=")
+                ):
                     stderr_lines.append(line)
                     if len(stderr_lines) > 250:
                         del stderr_lines[:50]
-                    if progress_cb is not None and total_dur > 0.0:
-                        enc_t = _parse_ffmpeg_time_seconds(line)
-                        if enc_t is not None:
-                            sm = _SPEED_RE.search(line)
-                            spd = float(sm.group(1)) if sm else 0.0
-                            frac = max(0.0, min(0.99, enc_t / total_dur))
-                            progress_cb(
-                                ExportProgress(
-                                    fraction=frac,
-                                    elapsed_s=time.monotonic() - start_wall,
-                                    encoded_time_s=enc_t,
-                                    total_duration_s=total_dur,
-                                    speed_x=spd,
-                                    status_text=f"Encoding ({settings.encoder_name}) {frac * 100:.1f}%",
-                                )
+
+                if progress_cb is None or total_dur <= 0.0:
+                    return
+
+                enc_t, spd = parse_ffmpeg_progress_line(line)
+                if spd is not None and spd > 0.0:
+                    last_speed = spd
+                if enc_t is not None and enc_t >= last_enc_t:
+                    last_enc_t = enc_t
+                    now = time.monotonic()
+                    if now - last_emit_wall >= 0.15 or enc_t >= total_dur * 0.99:
+                        last_emit_wall = now
+                        frac = max(0.0, min(0.99, last_enc_t / total_dur))
+                        elapsed = now - start_wall
+                        eta: Optional[float] = None
+                        if last_speed > 0.02:
+                            eta = max(0.0, (total_dur - last_enc_t) / last_speed)
+                        elif frac > 0.02:
+                            eta = max(0.0, elapsed * (1.0 - frac) / frac)
+                        eta_txt = f"  |  ETA {_format_eta(eta)}" if eta is not None else ""
+                        progress_cb(
+                            ExportProgress(
+                                fraction=frac,
+                                elapsed_s=elapsed,
+                                encoded_time_s=last_enc_t,
+                                total_duration_s=total_dur,
+                                speed_x=last_speed,
+                                status_text=f"Encoding ({settings.encoder_name}) {frac * 100:.1f}%{eta_txt}",
+                                eta_s=eta,
                             )
+                        )
+
+            try:
+                while True:
+                    chunk = proc.stderr.read(2048)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    # Split on both \r and \n so FFmpeg progress updates never stall
+                    while True:
+                        idx_r = buf.find(b"\r")
+                        idx_n = buf.find(b"\n")
+                        if idx_r == -1 and idx_n == -1:
+                            break
+                        if idx_r == -1:
+                            cut = idx_n
+                        elif idx_n == -1:
+                            cut = idx_r
+                        else:
+                            cut = min(idx_r, idx_n)
+                        raw_line = buf[:cut]
+                        buf = buf[cut + 1 :]
+                        _handle_line(raw_line.decode("utf-8", errors="replace").strip())
+                if buf:
+                    _handle_line(buf.decode("utf-8", errors="replace").strip())
             finally:
                 stderr_done.set()
 
@@ -742,6 +983,7 @@ class VideoExporter:
                     total_duration_s=total_dur,
                     speed_x=0.0,
                     status_text="Export complete",
+                    eta_s=0.0,
                 )
             )
 
@@ -801,6 +1043,7 @@ class VideoExporter:
             output_path=self.export_settings.output_path,
             preset_id=self.export_settings.preset_id,
             encoder_name="libx264",
+            quality_mode=self.export_settings.quality_mode,
             overlay_fps=self.export_settings.overlay_fps,
             use_hwaccel=False,
             auto_fallback_to_cpu=False,

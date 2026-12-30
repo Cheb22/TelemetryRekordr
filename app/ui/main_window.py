@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from app import APP_NAME, APP_VERSION, PROJECT_EXT
-from app.exporter import ExportProgress, ExportResult, ExportSettings
+from app.exporter import ExportProgress, ExportResult, ExportSettings, estimate_export_size_mb
 from app.fit_parser import TelemetrySample, TelemetrySeries, parse_fit_file
 from app.gauge_layout import GaugeLayout
 from app.paths import (
@@ -37,6 +37,7 @@ from app.ui.workers import (
     EncoderProbeThread,
     ExportThread,
     FrameDecodeWorker,
+    PreviewStreamThread,
     ThumbnailWorker,
 )
 from app.video_probe import (
@@ -62,21 +63,31 @@ class MainWindow(QMainWindow):
         self.series: Optional[TelemetrySeries] = None
         self._playhead: float = 0.0
         self._decode_req_id: int = 0
+        self._scrub_in_flight: bool = False
+        self._scrub_pending: bool = False
         self._transparent_preview: bool = False
         self._detected_encoders: List[EncoderProfile] = []
 
-        self._thread_pool = QThreadPool.globalInstance()
+        # Dedicated thread pools so thumbnail generation never stalls video frame scrubbing
+        self._scrub_pool = QThreadPool(self)
+        self._scrub_pool.setMaxThreadCount(1)
+        self._thumb_pool = QThreadPool(self)
+        self._thumb_pool.setMaxThreadCount(2)
+
+        self._preview_stream: Optional[PreviewStreamThread] = None
         self._export_thread: Optional[ExportThread] = None
         self._encoder_probe_thread: Optional[EncoderProbeThread] = None
 
+        # Fallback timer used only when playing overlay-only (no video clips)
         self._play_timer = QTimer(self)
-        self._play_timer.setInterval(100)  # 10 fps snappy preview playback step
+        self._play_timer.setInterval(66)
         self._play_timer.timeout.connect(self._on_playback_tick)
 
         self._build_ui()
         self._build_menus()
         self._start_encoder_probe()
         self._update_status_bar()
+        self._refresh_size_estimate()
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -121,6 +132,8 @@ class MainWindow(QMainWindow):
         self.inspector.fit_import_requested.connect(self._on_import_fit)
         self.inspector.auto_sync_requested.connect(self._on_auto_sync)
         self.inspector.offset_changed.connect(self._on_offset_changed)
+        self.inspector.sync_activity_time_selected.connect(self._on_sync_activity_time_selected)
+        self.inspector.sync_offset_nudge_requested.connect(self._on_sync_offset_nudge)
         self.inspector.layout_settings_changed.connect(self._on_layout_settings_changed)
         self.inspector.gauge_visibility_changed.connect(self._on_gauge_visibility_changed)
         self.inspector.save_layout_requested.connect(self._on_save_layout_json)
@@ -129,6 +142,7 @@ class MainWindow(QMainWindow):
         self.inspector.color_settings_changed.connect(self._on_color_settings_changed)
         self.inspector.before_after_requested.connect(self.preview_canvas.set_before_after)
         self.inspector.export_mode_changed.connect(self._on_export_mode_changed)
+        self.inspector.export_config_changed.connect(self._refresh_size_estimate)
         self.inspector.export_started.connect(self._on_start_export)
         self.inspector.export_cancelled.connect(self._on_cancel_export)
         main_splitter.addWidget(self.inspector)
@@ -213,6 +227,7 @@ class MainWindow(QMainWindow):
     def _on_encoders_probed(self, profiles: List[EncoderProfile]) -> None:
         self._detected_encoders = profiles
         self.inspector.set_available_encoders(profiles)
+        self._refresh_size_estimate()
         hw = [p.name for p in profiles if p.is_hardware]
         if hw:
             self.statusBar().showMessage(f"Detected GPU encoders: {', '.join(hw)}", 5000)
@@ -284,7 +299,7 @@ class MainWindow(QMainWindow):
         worker.signals.thumbnails_ready.connect(
             self.timeline_widget.track_canvas.set_clip_thumbnails
         )
-        self._thread_pool.start(worker)
+        self._thumb_pool.start(worker)
 
     def _on_import_videos(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(
@@ -345,6 +360,7 @@ class MainWindow(QMainWindow):
             self.project.timeline.auto_sync_offset(series)
 
         self.preview_canvas.set_telemetry_series(series)
+        self.inspector.set_sync_map_series(series)
         highlights = series.detect_highlights()
         sensors_str = ", ".join(sorted(series.available_sensors)) or "none"
         self.inspector.set_fit_status(
@@ -377,17 +393,43 @@ class MainWindow(QMainWindow):
             smoothing=self.project.active_layout.smoothing,
         )
 
+    def _refresh_overlays_and_sync_map(self) -> None:
+        sample = self._sample_at_playhead()
+        self.preview_canvas.refresh_overlays(sample)
+        self.inspector.update_sync_map_sample(sample, units=self.project.active_layout.units)
+
     def _refresh_highlights_and_overlays(self) -> None:
         projected = self.project.timeline.project_highlights(self.series)
         self.timeline_widget.set_highlights(projected)
-        self.preview_canvas.refresh_overlays(self._sample_at_playhead())
+        self._refresh_overlays_and_sync_map()
+
+    def _stop_preview_stream(self) -> None:
+        if self._preview_stream is not None:
+            stream = self._preview_stream
+            self._preview_stream = None
+            try:
+                stream.frame_ready.disconnect(self._on_stream_frame_ready)
+                stream.playback_ended.disconnect(self._on_stream_ended)
+                stream.playback_error.disconnect(self._on_stream_error)
+            except (RuntimeError, TypeError):
+                pass
+            stream.stop()
+            stream.wait(1500)
 
     def _request_preview_refresh(self) -> None:
-        self.preview_canvas.refresh_overlays(self._sample_at_playhead())
+        self._refresh_overlays_and_sync_map()
         if self._transparent_preview or not self.project.timeline.clips:
             self.preview_canvas.set_video_frames(None, None)
             return
 
+        # Coalesce rapid scrub requests: at most 1 decode in flight + 1 pending latest timestamp
+        if self._scrub_in_flight:
+            self._scrub_pending = True
+            return
+
+        self._launch_scrub_decode()
+
+    def _launch_scrub_decode(self) -> None:
         mapping = self.project.timeline.map_timeline_time(self._playhead)
         if mapping is None:
             return
@@ -399,8 +441,12 @@ class MainWindow(QMainWindow):
             if pip_t is not None:
                 pip_info = (pip, pip_t)
 
+        transition_blend = self.project.timeline.transition_at(self._playhead)
+
         self._decode_req_id += 1
         req_id = self._decode_req_id
+        self._scrub_in_flight = True
+        self._scrub_pending = False
         pw, ph = self.preview_canvas.preview_size
 
         worker = FrameDecodeWorker(
@@ -411,24 +457,73 @@ class MainWindow(QMainWindow):
             preview_h=ph,
             color_settings=self.project.color_settings,
             pip_info=pip_info,
+            transition_blend=transition_blend,
         )
         worker.signals.frame_ready.connect(self._on_preview_frame_ready)
-        self._thread_pool.start(worker)
+        self._scrub_pool.start(worker)
 
     def _on_preview_frame_ready(self, req_id: int, raw_img, graded_img) -> None:
-        # Discard stale frames when scrubbing rapidly
-        if req_id != self._decode_req_id:
-            return
-        self.preview_canvas.set_video_frames(raw_img, graded_img)
+        self._scrub_in_flight = False
+        if raw_img is not None and self._preview_stream is None:
+            self.preview_canvas.set_video_frames(raw_img, graded_img)
+        if self._scrub_pending and self._preview_stream is None and not self._transparent_preview:
+            self._launch_scrub_decode()
 
     def _on_play_toggled(self, playing: bool) -> None:
-        if playing:
-            if self.project.timeline.total_duration() <= 0.0 and self.series is None:
-                self.timeline_widget.set_playing(False)
-                return
-            self._play_timer.start()
-        else:
+        if not playing:
             self._play_timer.stop()
+            self._stop_preview_stream()
+            return
+
+        total_vid = self.project.timeline.total_duration()
+        if total_vid <= 0.0 and self.series is None:
+            self.timeline_widget.set_playing(False)
+            return
+
+        # Restart from 0 if playhead is at the very end
+        if total_vid > 0.0 and self._playhead >= total_vid - 0.1:
+            self._playhead = 0.0
+            self.timeline_widget.set_playhead(0.0)
+
+        # Overlay-only playback (no video clips or transparent mode) uses timer
+        if self._transparent_preview or total_vid <= 0.0 or not has_ffmpeg():
+            self._play_timer.start()
+            return
+
+        # Real-time streaming FFmpeg preview playback with clips, speeds, transitions & PiP
+        self._stop_preview_stream()
+        pw, ph = self.preview_canvas.preview_size
+        stream = PreviewStreamThread(
+            timeline=self.project.timeline,
+            start_time_s=self._playhead,
+            preview_w=pw,
+            preview_h=ph,
+            color_settings=self.project.color_settings,
+            fps=24,
+            parent=self,
+        )
+        stream.frame_ready.connect(self._on_stream_frame_ready)
+        stream.playback_ended.connect(self._on_stream_ended)
+        stream.playback_error.connect(self._on_stream_error)
+        self._preview_stream = stream
+        stream.start()
+
+    def _on_stream_frame_ready(self, timeline_t: float, raw_img, graded_img) -> None:
+        if self._preview_stream is None:
+            return
+        self._playhead = timeline_t
+        self.preview_canvas.set_video_frames(raw_img, graded_img)
+        self.timeline_widget.set_playhead(timeline_t)
+        self._refresh_overlays_and_sync_map()
+
+    def _on_stream_ended(self) -> None:
+        self._stop_preview_stream()
+        self.timeline_widget.set_playing(False)
+
+    def _on_stream_error(self, message: str) -> None:
+        self._stop_preview_stream()
+        self.timeline_widget.set_playing(False)
+        self.statusBar().showMessage(f"Preview playback error: {message}", 6000)
 
     def _on_playback_tick(self) -> None:
         total = self.project.timeline.total_duration()
@@ -439,16 +534,19 @@ class MainWindow(QMainWindow):
             self.timeline_widget.set_playing(False)
             return
 
-        self._playhead += 0.1
+        self._playhead += 0.066
         if self._playhead >= total:
             self._playhead = 0.0
             self._play_timer.stop()
             self.timeline_widget.set_playing(False)
 
         self.timeline_widget.set_playhead(self._playhead)
-        self._request_preview_refresh()
+        self._refresh_overlays_and_sync_map()
 
     def _on_playhead_changed(self, t: float) -> None:
+        if self._preview_stream is not None:
+            self._stop_preview_stream()
+            self.timeline_widget.set_playing(False)
         self._playhead = t
         self._request_preview_refresh()
 
@@ -456,6 +554,9 @@ class MainWindow(QMainWindow):
     # Inspector & Canvas Synchronization
     # ------------------------------------------------------------------
     def _on_timeline_modified(self) -> None:
+        if self._preview_stream is not None:
+            self._stop_preview_stream()
+            self.timeline_widget.set_playing(False)
         total = self.project.timeline.total_duration()
         self._playhead = max(0.0, min(self._playhead, total))
         self.timeline_widget.set_playhead(self._playhead)
@@ -463,18 +564,14 @@ class MainWindow(QMainWindow):
         self._refresh_highlights_and_overlays()
         self._request_preview_refresh()
         self._update_status_bar()
+        self._refresh_size_estimate()
 
     def _on_auto_sync(self) -> None:
         if self.series is None:
             QMessageBox.information(self, "Auto-Sync", "Load a .fit file first.")
             return
         off = self.project.timeline.auto_sync_offset(self.series)
-        self.inspector.sync_from_models(
-            self.project.active_layout,
-            self.project.color_settings,
-            self.project.export_settings,
-            offset_s=off,
-        )
+        self.inspector.set_offset_display(off)
         self._refresh_highlights_and_overlays()
         self.statusBar().showMessage(f"Auto-sync applied (offset: {off:+.1f}s)", 4000)
 
@@ -482,9 +579,29 @@ class MainWindow(QMainWindow):
         self.project.timeline.telemetry_offset_s = value
         self._refresh_highlights_and_overlays()
 
+    def _on_sync_activity_time_selected(self, elapsed_s: float) -> None:
+        """Snap telemetry_offset_s so the current video playhead matches `elapsed_s` in the FIT track."""
+        if self.series is None:
+            return
+        target_fit_utc = self.series.start_timestamp + elapsed_s
+        mapping = self.project.timeline.map_timeline_time(self._playhead)
+        if mapping is not None and mapping.source_utc is not None:
+            new_offset = round(target_fit_utc - mapping.source_utc, 1)
+        else:
+            new_offset = round(elapsed_s - self._playhead, 1)
+        self.project.timeline.telemetry_offset_s = new_offset
+        self.inspector.set_offset_display(new_offset)
+        self._refresh_highlights_and_overlays()
+
+    def _on_sync_offset_nudge(self, delta_s: float) -> None:
+        new_offset = round(self.project.timeline.telemetry_offset_s + delta_s, 1)
+        self.project.timeline.telemetry_offset_s = new_offset
+        self.inspector.set_offset_display(new_offset)
+        self._refresh_highlights_and_overlays()
+
     def _on_layout_settings_changed(self) -> None:
         self.project.sync_shared_layout_settings()
-        self.preview_canvas.refresh_overlays(self._sample_at_playhead())
+        self._refresh_overlays_and_sync_map()
 
     def _on_gauge_visibility_changed(self) -> None:
         self.preview_canvas.rebuild_gauges()
@@ -499,9 +616,38 @@ class MainWindow(QMainWindow):
         self.inspector.set_before_after_checked(checked)
 
     def _on_color_settings_changed(self) -> None:
-        self._request_preview_refresh()
+        if self._preview_stream is not None:
+            self._preview_stream.update_color_settings(self.project.color_settings)
+        else:
+            self._request_preview_refresh()
+
+    def _refresh_size_estimate(self) -> None:
+        if not self.project.timeline.clips:
+            self.inspector.set_size_estimate_text("Import a video clip to estimate file size")
+            return
+        settings = self.inspector.current_export_settings()
+        src_mb, est_mb, vid_kbps = estimate_export_size_mb(
+            self.project.timeline,
+            settings,
+            layout=self.project.active_layout,
+        )
+
+        def _fmt_sz(mb: float) -> str:
+            return f"{mb / 1024.0:.2f} GB" if mb >= 1024.0 else f"{mb:.0f} MB"
+
+        if src_mb > 0.5:
+            self.inspector.set_size_estimate_text(
+                f"Source: {_fmt_sz(src_mb)}  →  Est. Export: ~{_fmt_sz(est_mb)} ({vid_kbps / 1000.0:.1f} Mbps)"
+            )
+        else:
+            self.inspector.set_size_estimate_text(
+                f"Est. Export: ~{_fmt_sz(est_mb)} ({vid_kbps / 1000.0:.1f} Mbps)"
+            )
 
     def _on_export_mode_changed(self, mode: str) -> None:
+        if self._preview_stream is not None:
+            self._stop_preview_stream()
+            self.timeline_widget.set_playing(False)
         if mode == "9:16":
             self.project.active_aspect = "9:16"
             self._transparent_preview = False
@@ -522,6 +668,7 @@ class MainWindow(QMainWindow):
             offset_s=self.project.timeline.telemetry_offset_s,
         )
         self._request_preview_refresh()
+        self._refresh_size_estimate()
 
     def _on_save_layout_json(self) -> None:
         start_dir = str(get_user_presets_dir())
@@ -655,6 +802,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _on_new_project(self) -> None:
         self._play_timer.stop()
+        self._stop_preview_stream()
         self.timeline_widget.set_playing(False)
         self.project = StudioProject()
         self.project_path = None
@@ -662,6 +810,7 @@ class MainWindow(QMainWindow):
         self._playhead = 0.0
         self.timeline_widget.set_timeline(self.project.timeline)
         self.preview_canvas.set_telemetry_series(None)
+        self.inspector.set_sync_map_series(None)
         self.preview_canvas.set_layout(self.project.active_layout, transparent_mode=False)
         self.preview_canvas.set_video_frames(None, None)
         self.inspector.set_fit_status("No .fit telemetry loaded")
@@ -672,6 +821,7 @@ class MainWindow(QMainWindow):
             offset_s=0.0,
         )
         self._update_status_bar()
+        self._refresh_size_estimate()
 
     def _on_open_project(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -689,6 +839,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Project Open Error", str(exc))
             return
 
+        self._stop_preview_stream()
         self.project = loaded
         self.project_path = Path(path)
         self._playhead = 0.0
@@ -702,6 +853,7 @@ class MainWindow(QMainWindow):
         else:
             self.series = None
             self.preview_canvas.set_telemetry_series(None)
+            self.inspector.set_sync_map_series(None)
 
         self.preview_canvas.set_layout(self.project.active_layout, transparent_mode=False)
         self.inspector.sync_from_models(
@@ -754,10 +906,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         self._play_timer.stop()
+        self._stop_preview_stream()
         if self._export_thread is not None and self._export_thread.isRunning():
             self._export_thread.cancel()
             self._export_thread.wait(3000)
         if self._encoder_probe_thread is not None and self._encoder_probe_thread.isRunning():
             self._encoder_probe_thread.wait(1500)
-        self._thread_pool.waitForDone(1500)
+        self._scrub_pool.waitForDone(1500)
+        self._thumb_pool.waitForDone(1500)
         super().closeEvent(event)
