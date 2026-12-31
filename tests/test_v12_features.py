@@ -433,6 +433,7 @@ def test_stabilized_edit_preview_playback_order_and_live_stream(qapp, tmp_path: 
 
 def test_gyroflow_cli_presets_command_progress_and_export_preview_cache(qapp, tmp_path: Path):
     import json
+    from app.paths import get_default_gopro_hero_2024_lens_profile
     from app.stabilizer import (
         build_gyroflow_command,
         build_gyroflow_preset_dict,
@@ -441,48 +442,103 @@ def test_gyroflow_cli_presets_command_progress_and_export_preview_cache(qapp, tm
     )
     from app.ui.workers import build_preview_stream_command
 
+    # Bundled GoPro HERO (2024) Wide 16:9 lens profile exists and is valid JSON
+    hero_lens = get_default_gopro_hero_2024_lens_profile()
+    assert hero_lens is not None and hero_lens.is_file()
+    lens_data = json.loads(hero_lens.read_text(encoding="utf-8"))
+    assert lens_data["camera_brand"] == "GoPro"
+    assert lens_data["lens_model"] == "Wide"
+    assert lens_data["calib_dimension"] == {"w": 3840, "h": 2160}
+
+    # Mounted/Bike default: 0.25s smoothness, FOV 1.0, Dynamic zoom 6.0s, 120% cap, Horizon Lock On
     stab = StabilizationSettings()
     stab.apply_preset("gyroflow_cycling")
     assert stab.enabled is True
     assert stab.engine == "gyroflow"
-    assert stab.gyroflow_horizon_lock == "banked"
+    assert stab.gyroflow_smoothness == pytest.approx(0.25)
+    assert stab.gyroflow_fov == pytest.approx(1.0)
+    assert stab.gyroflow_zoom_speed == pytest.approx(6.0)
+    assert stab.gyroflow_max_zoom == 120
+    assert stab.gyroflow_horizon_lock == "full"
+    assert stab.gyroflow_lens_profile_mode == "gopro_hero_2024_wide"
+    assert stab.gyroflow_4k_downscale_1440p == "auto"
     assert stab.gyroflow_optical_fallback is True
 
-    # Preset JSON matches Gyroflow v1.7 schema
     preset_dict = build_gyroflow_preset_dict(stab)
     assert preset_dict["version"] == 4
     s = preset_dict["stabilization"]
+    assert s["fov"] == pytest.approx(1.0)
     assert s["method"] == "Default"
     assert s["smoothing_params"][0]["name"] == "smoothness"
-    assert s["smoothing_params"][0]["value"] == pytest.approx(0.55)
-    assert s["horizon_lock_amount"] == 100.0
-    assert s["automatic_lock"] is True
+    assert s["smoothing_params"][0]["value"] == pytest.approx(0.25)
+    assert s["adaptive_zoom_window"] == pytest.approx(6.0)
     assert s["adaptive_zoom_method"] == 1
+    assert s["max_zoom"] == pytest.approx(120.0)
+    assert s["horizon_lock_amount"] == 100.0
+    assert s["automatic_lock"] is False
 
-    # Full horizon lock disables banked automatic_lock
+    # Trail / Action default: 0.15s smoothness, Horizon Lock Off (for banked leans & action angles)
+    stab.apply_preset("gyroflow_trail")
+    s_trail = build_gyroflow_preset_dict(stab)["stabilization"]
+    assert s_trail["smoothing_params"][0]["value"] == pytest.approx(0.15)
+    assert s_trail["horizon_lock_amount"] == 0.0
+    assert s_trail["automatic_lock"] is False
+
+    # Banked Auto default: 0.20s smoothness, automatic banked-turn leveling
     stab.apply_preset("gyroflow_horizon")
-    s_full = build_gyroflow_preset_dict(stab)["stabilization"]
-    assert s_full["horizon_lock_amount"] == 100.0
-    assert s_full["automatic_lock"] is False
+    s_banked = build_gyroflow_preset_dict(stab)["stabilization"]
+    assert s_banked["smoothing_params"][0]["value"] == pytest.approx(0.20)
+    assert s_banked["horizon_lock_amount"] == 100.0
+    assert s_banked["automatic_lock"] is True
 
-    # Command line flags (HEVC, audio copy, --stdout-progress, --optical-correction, CPU fallback flag)
+    # Static crop uses adaptive_zoom_window = -1.0; No zoom uses 0.0
+    stab.gyroflow_zoom_mode = "static"
+    assert build_gyroflow_preset_dict(stab)["stabilization"]["adaptive_zoom_window"] == -1.0
+    stab.gyroflow_zoom_mode = "none"
+    assert build_gyroflow_preset_dict(stab)["stabilization"]["adaptive_zoom_window"] == 0.0
+    stab.apply_preset("gyroflow_cycling")
+
+    # Command line flags: GoPro Wide lens profile passed, ~50 Mbps H.265 source-matched bitrate, audio copy
     src = tmp_path / "GX010001.MP4"
     src.write_bytes(b"0" * 1024)
     out = tmp_path / "gf_out.mp4"
 
-    cmd_gpu = build_gyroflow_command(src, out, stab, source_bitrate_kbps=40000, use_gpu=True, gyroflow_bin="Gyroflow.exe")
+    cmd_gpu = build_gyroflow_command(
+        src, out, stab, source_bitrate_kbps=50000, source_width=3840, source_height=2160,
+        use_gpu=True, gyroflow_bin="Gyroflow.exe",
+    )
     assert cmd_gpu[0] == "Gyroflow.exe"
+    assert str(hero_lens.resolve()) in cmd_gpu
     assert "-f" in cmd_gpu and "--stdout-progress" in cmd_gpu
     assert "--optical-correction" in cmd_gpu and "50" in cmd_gpu
     assert "--no-gpu-decoding" not in cmd_gpu
     out_p = json.loads(cmd_gpu[cmd_gpu.index("-p") + 1])
     assert out_p["codec"] == "H.265/HEVC"
+    assert out_p["bitrate"] == pytest.approx(50.0)
     assert out_p["audio_codec"] == "Copy"
     assert out_p["use_gpu"] is True
+    # At 120% max zoom, 4K stays native 4K
+    assert "output_width" not in out_p
 
-    cmd_cpu = build_gyroflow_command(src, out, stab, use_gpu=False, gyroflow_bin="Gyroflow.exe")
+    # Pushing dynamic zoom limit past 120% on a 4K clip auto-exports at 2560x1440 to avoid upscaling cropped pixels
+    stab.gyroflow_max_zoom = 135
+    cmd_1440 = build_gyroflow_command(
+        src, out, stab, source_bitrate_kbps=0, source_width=3840, source_height=2160,
+        use_gpu=True, gyroflow_bin="Gyroflow.exe",
+    )
+    out_1440 = json.loads(cmd_1440[cmd_1440.index("-p") + 1])
+    assert out_1440["bitrate"] == pytest.approx(50.0)
+    assert out_1440["output_width"] == 2560 and out_1440["output_height"] == 1440
+
+    # Auto lens profile mode omits explicit lens JSON positional arg
+    stab.gyroflow_lens_profile_mode = "auto"
+    cmd_cpu = build_gyroflow_command(src, out, stab, source_width=1920, source_height=1080, use_gpu=False, gyroflow_bin="Gyroflow.exe")
+    assert str(hero_lens.resolve()) not in cmd_cpu
     assert "--no-gpu-decoding" in cmd_cpu
-    assert json.loads(cmd_cpu[cmd_cpu.index("-p") + 1])["use_gpu"] is False
+    out_cpu = json.loads(cmd_cpu[cmd_cpu.index("-p") + 1])
+    assert out_cpu["use_gpu"] is False
+    assert "output_width" not in out_cpu  # 1080p clip is never downscaled to 1440p
+    stab.apply_preset("gyroflow_cycling")
 
     # Progress line parsing
     sync_p = parse_gyroflow_progress_line("[00000001] Synchronization progress: 50.0%")
@@ -525,13 +581,21 @@ def test_gyroflow_cli_presets_command_progress_and_export_preview_cache(qapp, tm
     saved = proj.save(tmp_path / "v14.tstudio")
     loaded = StudioProject.load(saved)
     assert loaded.stabilization.engine == "gyroflow"
-    assert loaded.stabilization.gyroflow_horizon_lock == "banked"
+    assert loaded.stabilization.gyroflow_smoothness == pytest.approx(0.25)
+    assert loaded.stabilization.gyroflow_zoom_speed == pytest.approx(6.0)
+    assert loaded.stabilization.gyroflow_max_zoom == 120
+    assert loaded.stabilization.gyroflow_horizon_lock == "full"
+    assert loaded.stabilization.gyroflow_lens_profile_mode == "gopro_hero_2024_wide"
+    assert loaded.stabilization.gyroflow_4k_downscale_1440p == "auto"
 
     win = MainWindow()
     win.inspector._on_stab_preset_clicked("gyroflow_cycling")
     assert win.project.stabilization.engine == "gyroflow"
     assert not win.inspector._gyroflow_controls.isHidden()
     assert win.inspector._vidstab_controls.isHidden()
+    assert win.inspector._lbl_gf_smooth.text() == "0.25s"
+    assert win.inspector._lbl_gf_zoom_speed.text() == "6.0s"
+    assert win.inspector._lbl_gf_max_zoom.text() == "120%"
     assert "Gyroflow" in win.inspector._btn_stab_analyze.text()
     win.close()
 

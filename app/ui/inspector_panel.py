@@ -185,6 +185,7 @@ class InspectorPanel(QTabWidget):
         accents = {
             "off": "#64748b",
             "gyroflow_cycling": "#6366f1",
+            "gyroflow_trail": "#06b6d4",
             "gyroflow_horizon": "#22d3ee",
             "cycling_road": "#34d399",
             "gentle": "#38bdf8",
@@ -192,7 +193,8 @@ class InspectorPanel(QTabWidget):
             "boost": "#a78bfa",
             "deshake_fast": "#f59e0b",
         }
-        for idx, (sid, preset) in enumerate(STABILIZATION_PRESETS.items()):
+        grid_idx = 0
+        for sid, preset in STABILIZATION_PRESETS.items():
             btn = QPushButton(preset.name)
             btn.setCheckable(True)
             btn.setToolTip(preset.description)
@@ -201,7 +203,13 @@ class InspectorPanel(QTabWidget):
             )
             btn.clicked.connect(lambda _=False, p=sid: self._on_stab_preset_clicked(p))
             self._stab_buttons[sid] = btn
-            stab_grid.addWidget(btn, idx // 2, idx % 2)
+            if sid == "off":
+                stab_grid.addWidget(btn, 0, 0, 1, 2)
+            else:
+                row = 1 + (grid_idx // 2)
+                col = grid_idx % 2
+                stab_grid.addWidget(btn, row, col)
+                grid_idx += 1
         stab_v.addLayout(stab_grid)
 
         # --- Gyroflow CLI Controls Container ---
@@ -225,37 +233,86 @@ class InspectorPanel(QTabWidget):
         gf_form = QFormLayout()
         gf_form.setSpacing(7)
 
+        # Lens Profile selector (defaults to GoPro HERO 2024 Wide 16:9)
+        lens_row = QHBoxLayout()
+        self._combo_gf_lens = QComboBox()
+        self._combo_gf_lens.addItem("GoPro HERO (2024) Wide 16:9", "gopro_hero_2024_wide")
+        self._combo_gf_lens.addItem("Auto-Detect from Video", "auto")
+        self._combo_gf_lens.addItem("Custom Lens JSON…", "custom")
+        self._combo_gf_lens.setToolTip(
+            "Bundled GoPro HERO (2024) Wide 16:9 profile ensures unmodded HERO 4K clips stabilize reliably out of the box"
+        )
+        self._combo_gf_lens.currentIndexChanged.connect(self._on_stab_sliders_changed)
+        lens_row.addWidget(self._combo_gf_lens, 1)
+        self._btn_gf_lens = QPushButton("…")
+        self._btn_gf_lens.setFixedWidth(28)
+        self._btn_gf_lens.setToolTip("Browse to a custom Gyroflow .json lens profile")
+        self._btn_gf_lens.clicked.connect(self._on_pick_gyroflow_lens_profile)
+        lens_row.addWidget(self._btn_gf_lens)
+        gf_form.addRow("Lens Profile:", lens_row)
+
         self._slider_gf_smooth = QSlider(Qt.Horizontal)
         self._slider_gf_smooth.setRange(5, 100)
-        self._slider_gf_smooth.setValue(55)
-        self._lbl_gf_smooth = QLabel("0.55")
+        self._slider_gf_smooth.setValue(25)
+        self._slider_gf_smooth.setToolTip(
+            "0.15s for handheld/trail shots, 0.25s for mounted bike/car glides (higher values crop 16:9 more aggressively)"
+        )
+        self._lbl_gf_smooth = QLabel("0.25s")
         self._lbl_gf_smooth.setFixedWidth(46)
         self._lbl_gf_smooth.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._slider_gf_smooth.valueChanged.connect(self._on_stab_sliders_changed)
         gf_form.addRow("Smoothness:", self._pair_slider(self._slider_gf_smooth, self._lbl_gf_smooth))
 
         self._combo_gf_horizon = QComboBox()
+        self._combo_gf_horizon.addItem("On — Level Ground (Bike / Car)", "full")
         self._combo_gf_horizon.addItem("Banked Turns (Cycling Auto)", "banked")
-        self._combo_gf_horizon.addItem("Full 100% Horizon Lock", "full")
-        self._combo_gf_horizon.addItem("Horizon Lock Off", "off")
+        self._combo_gf_horizon.addItem("Off — Banked Leans / Action", "off")
+        self._combo_gf_horizon.setToolTip(
+            "On for walking, car, or bike mounts where you want level ground; Off for banked leans or action angles"
+        )
         self._combo_gf_horizon.currentIndexChanged.connect(self._on_stab_sliders_changed)
         gf_form.addRow("Horizon Lock:", self._combo_gf_horizon)
 
         self._combo_gf_zoom_mode = QComboBox()
-        self._combo_gf_zoom_mode.addItem("Dynamic Zoom (Recommended)", "dynamic")
+        self._combo_gf_zoom_mode.addItem("Dynamic Zoom (FOV 1.0)", "dynamic")
         self._combo_gf_zoom_mode.addItem("Static Zoom (Fixed Crop)", "static")
         self._combo_gf_zoom_mode.addItem("No Zoom", "none")
         self._combo_gf_zoom_mode.currentIndexChanged.connect(self._on_stab_sliders_changed)
         gf_form.addRow("Zoom Mode:", self._combo_gf_zoom_mode)
 
+        self._slider_gf_zoom_speed = QSlider(Qt.Horizontal)
+        self._slider_gf_zoom_speed.setRange(10, 100)  # 1.0s .. 10.0s in 0.1s steps
+        self._slider_gf_zoom_speed.setValue(60)
+        self._slider_gf_zoom_speed.setToolTip(
+            "Dynamic zooming speed (5–7s recommended so the crop breathes smoothly instead of staying tight)"
+        )
+        self._lbl_gf_zoom_speed = QLabel("6.0s")
+        self._lbl_gf_zoom_speed.setFixedWidth(46)
+        self._lbl_gf_zoom_speed.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._slider_gf_zoom_speed.valueChanged.connect(self._on_stab_sliders_changed)
+        gf_form.addRow("Zoom Speed:", self._pair_slider(self._slider_gf_zoom_speed, self._lbl_gf_zoom_speed))
+
         self._slider_gf_max_zoom = QSlider(Qt.Horizontal)
         self._slider_gf_max_zoom.setRange(105, 180)
-        self._slider_gf_max_zoom.setValue(130)
-        self._lbl_gf_max_zoom = QLabel("130%")
+        self._slider_gf_max_zoom.setValue(120)
+        self._slider_gf_max_zoom.setToolTip(
+            "Max dynamic crop limit (120% recommended for 4K 16:9; higher values can auto-export 2560×1440)"
+        )
+        self._lbl_gf_max_zoom = QLabel("120%")
         self._lbl_gf_max_zoom.setFixedWidth(46)
         self._lbl_gf_max_zoom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._slider_gf_max_zoom.valueChanged.connect(self._on_stab_sliders_changed)
         gf_form.addRow("Zoom Limit:", self._pair_slider(self._slider_gf_max_zoom, self._lbl_gf_max_zoom))
+
+        self._combo_gf_4k_res = QComboBox()
+        self._combo_gf_4k_res.addItem("Auto 1440p if Zoom > 120%", "auto")
+        self._combo_gf_4k_res.addItem("Always 2560×1440 (4K Clips)", "always")
+        self._combo_gf_4k_res.addItem("Keep Native 4K (3840×2160)", "off")
+        self._combo_gf_4k_res.setToolTip(
+            "Avoids upscaling cropped pixels on 4K clips when dynamic zoom exceeds 120% (matches ~50 Mbps H.265 source bitrate)"
+        )
+        self._combo_gf_4k_res.currentIndexChanged.connect(self._on_stab_sliders_changed)
+        gf_form.addRow("4K Output:", self._combo_gf_4k_res)
 
         self._chk_gf_optical = QCheckBox("Optical correction fallback (works even without gyro)")
         self._chk_gf_optical.setChecked(True)
@@ -1139,16 +1196,29 @@ class InspectorPanel(QTabWidget):
             self._lbl_gf_bin.setStyleSheet("color: #f59e0b; font-size: 11px;")
 
         # Gyroflow widgets
+        lens_idx = self._combo_gf_lens.findData(stab.gyroflow_lens_profile_mode)
+        if lens_idx >= 0:
+            self._combo_gf_lens.setCurrentIndex(lens_idx)
+        self._btn_gf_lens.setEnabled(stab.gyroflow_lens_profile_mode == "custom")
+        if stab.gyroflow_lens_profile_mode == "custom" and stab.gyroflow_lens_profile_path:
+            self._combo_gf_lens.setToolTip(f"Custom lens profile: {stab.gyroflow_lens_profile_path}")
+
         self._slider_gf_smooth.setValue(int(round(stab.gyroflow_smoothness * 100)))
-        self._lbl_gf_smooth.setText(f"{stab.gyroflow_smoothness:.2f}")
+        self._lbl_gf_smooth.setText(f"{stab.gyroflow_smoothness:.2f}s")
         h_idx = self._combo_gf_horizon.findData(stab.gyroflow_horizon_lock)
         if h_idx >= 0:
             self._combo_gf_horizon.setCurrentIndex(h_idx)
         z_idx = self._combo_gf_zoom_mode.findData(stab.gyroflow_zoom_mode)
         if z_idx >= 0:
             self._combo_gf_zoom_mode.setCurrentIndex(z_idx)
+        self._slider_gf_zoom_speed.setValue(int(round(stab.gyroflow_zoom_speed * 10)))
+        self._lbl_gf_zoom_speed.setText(f"{stab.gyroflow_zoom_speed:.1f}s")
+        self._slider_gf_zoom_speed.setEnabled(stab.gyroflow_zoom_mode == "dynamic")
         self._slider_gf_max_zoom.setValue(stab.gyroflow_max_zoom)
         self._lbl_gf_max_zoom.setText(f"{stab.gyroflow_max_zoom}%")
+        ds_idx = self._combo_gf_4k_res.findData(stab.gyroflow_4k_downscale_1440p)
+        if ds_idx >= 0:
+            self._combo_gf_4k_res.setCurrentIndex(ds_idx)
         self._chk_gf_optical.setChecked(stab.gyroflow_optical_fallback)
         self._edit_gf_preset.setText(stab.gyroflow_preset_path or "")
 
@@ -1188,7 +1258,8 @@ class InspectorPanel(QTabWidget):
         self.stabilization_changed.emit()
 
     def _on_stab_sliders_changed(self) -> None:
-        self._lbl_gf_smooth.setText(f"{self._slider_gf_smooth.value() / 100.0:.2f}")
+        self._lbl_gf_smooth.setText(f"{self._slider_gf_smooth.value() / 100.0:.2f}s")
+        self._lbl_gf_zoom_speed.setText(f"{self._slider_gf_zoom_speed.value() / 10.0:.1f}s")
         self._lbl_gf_max_zoom.setText(f"{self._slider_gf_max_zoom.value()}%")
         self._lbl_stab_shakiness.setText(f"{self._slider_stab_shakiness.value()} / 10")
         self._lbl_stab_accuracy.setText(f"{self._slider_stab_accuracy.value()} / 15")
@@ -1196,10 +1267,17 @@ class InspectorPanel(QTabWidget):
         self._lbl_stab_zoom.setText(f"{self._slider_stab_zoom.value()}%")
         if self._syncing:
             return
+        lens_mode = str(self._combo_gf_lens.currentData() or "gopro_hero_2024_wide")
+        zoom_mode = str(self._combo_gf_zoom_mode.currentData() or "dynamic")
+        self._btn_gf_lens.setEnabled(lens_mode == "custom")
+        self._slider_gf_zoom_speed.setEnabled(zoom_mode == "dynamic")
+        self._stabilization.gyroflow_lens_profile_mode = lens_mode
         self._stabilization.gyroflow_smoothness = self._slider_gf_smooth.value() / 100.0
-        self._stabilization.gyroflow_horizon_lock = str(self._combo_gf_horizon.currentData() or "banked")
-        self._stabilization.gyroflow_zoom_mode = str(self._combo_gf_zoom_mode.currentData() or "dynamic")
+        self._stabilization.gyroflow_horizon_lock = str(self._combo_gf_horizon.currentData() or "full")
+        self._stabilization.gyroflow_zoom_mode = zoom_mode
+        self._stabilization.gyroflow_zoom_speed = self._slider_gf_zoom_speed.value() / 10.0
         self._stabilization.gyroflow_max_zoom = self._slider_gf_max_zoom.value()
+        self._stabilization.gyroflow_4k_downscale_1440p = str(self._combo_gf_4k_res.currentData() or "auto")
         self._stabilization.gyroflow_optical_fallback = self._chk_gf_optical.isChecked()
         self._stabilization.shakiness = self._slider_stab_shakiness.value()
         self._stabilization.accuracy = self._slider_stab_accuracy.value()
@@ -1207,6 +1285,21 @@ class InspectorPanel(QTabWidget):
         self._stabilization.zoom = self._slider_stab_zoom.value()
         self._stabilization.use_hevc_hwaccel = self._chk_stab_hevc_hwaccel.isChecked()
         self._stabilization.sharpen = self._chk_stab_sharpen.isChecked()
+        self.stabilization_changed.emit()
+
+    def _on_pick_gyroflow_lens_profile(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Gyroflow Lens Profile (.json)", "", "Gyroflow Lens Profile (*.json)"
+        )
+        if not path:
+            return
+        self._stabilization.gyroflow_lens_profile_mode = "custom"
+        self._stabilization.gyroflow_lens_profile_path = path
+        self._syncing = True
+        try:
+            self._sync_stabilization_controls()
+        finally:
+            self._syncing = False
         self.stabilization_changed.emit()
 
     def _on_pick_gyroflow_bin(self) -> None:

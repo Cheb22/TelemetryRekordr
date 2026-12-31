@@ -114,6 +114,19 @@ def get_luts_dir() -> Path:
     return get_assets_dir() / "luts"
 
 
+def get_lens_profiles_dir() -> Path:
+    """Locate the bundled ``assets/lens_profiles`` directory."""
+    return get_assets_dir() / "lens_profiles"
+
+
+def get_default_gopro_hero_2024_lens_profile() -> Optional[Path]:
+    """Return the bundled GoPro HERO (2024) Wide 16:9 Gyroflow lens profile path if present."""
+    candidate = get_lens_profiles_dir() / "GoPro_HERO_2024_Wide_NO-EIS_4k_16by9.json"
+    if candidate.is_file():
+        return candidate
+    return None
+
+
 def get_icon_path() -> Optional[Path]:
     """Locate the bundled application icon (``.ico`` on Windows, ``.png`` fallback)."""
     assets = get_assets_dir()

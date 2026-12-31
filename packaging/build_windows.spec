@@ -9,10 +9,14 @@ ROOT = Path(SPECPATH).resolve().parent
 datas = []
 binaries = []
 
-# Bundle .cube LUTs and read-only assets
+# Bundle .cube LUTs, Gyroflow lens profiles, and read-only assets
 assets_luts = ROOT / "assets" / "luts"
 if assets_luts.is_dir():
     datas.append((str(assets_luts), "assets/luts"))
+
+assets_lenses = ROOT / "assets" / "lens_profiles"
+if assets_lenses.is_dir():
+    datas.append((str(assets_lenses), "assets/lens_profiles"))
 
 for icon_name in ("icon.ico", "icon.png"):
     icon_file = ROOT / "assets" / icon_name

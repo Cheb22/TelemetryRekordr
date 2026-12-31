@@ -759,6 +759,8 @@ class StabilizeAnalyzeThread(QThread):
                         source_path=clip.source_path,
                         settings=self._settings,
                         source_bitrate_kbps=clip.media_info.effective_bitrate_kbps,
+                        source_width=clip.media_info.width,
+                        source_height=clip.media_info.height,
                         progress_cb=_gf_cb,
                         cancel_check=self._cancel.is_set,
                     )

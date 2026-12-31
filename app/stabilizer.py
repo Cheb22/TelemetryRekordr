@@ -18,6 +18,7 @@ from app.color_grader import escape_ffmpeg_filter_path
 from app.logging_setup import log_ffmpeg_failure
 from app.paths import (
     get_app_data_dir,
+    get_default_gopro_hero_2024_lens_profile,
     get_ffmpeg_path,
     get_gyroflow_cache_dir,
     get_gyroflow_path,
@@ -47,10 +48,14 @@ class StabilizationPreset:
     optzoom: int  # 0=fixed, 1=optimal static, 2=adaptive dynamic (HyperSmooth-like)
     sharpen: bool
     engine: str  # "gyroflow", "vidstab", or "deshake"
-    gyroflow_smoothness: float = 0.55
+    gyroflow_smoothness: float = 0.25
+    gyroflow_fov: float = 1.0
     gyroflow_zoom_mode: str = "dynamic"  # "dynamic", "static", "none"
-    gyroflow_max_zoom: int = 130  # %
-    gyroflow_horizon_lock: str = "banked"  # "off", "banked", "full"
+    gyroflow_zoom_speed: float = 6.0  # seconds (5-7s recommended for smooth breathing dynamic crop)
+    gyroflow_max_zoom: int = 120  # % (120% cap avoids aggressive 16:9 crop/upscaling on 4K)
+    gyroflow_horizon_lock: str = "full"  # "full" (On), "banked" (Auto), "off" (Off)
+    gyroflow_lens_profile_mode: str = "gopro_hero_2024_wide"  # "gopro_hero_2024_wide", "auto", "custom"
+    gyroflow_4k_downscale_1440p: str = "auto"  # "auto" (>120% zoom on 4K -> 2560x1440), "always", "off"
     gyroflow_optical_fallback: bool = True
 
 
@@ -69,8 +74,11 @@ STABILIZATION_PRESETS: Dict[str, StabilizationPreset] = {
     ),
     "gyroflow_cycling": StabilizationPreset(
         id="gyroflow_cycling",
-        name="Gyroflow Cycling (Gyro)",
-        description="Bundled Gyroflow CLI using GoPro GPMF gyroscope + lens profile + natural banked-turn horizon lock",
+        name="Gyroflow HERO Mounted (0.25s)",
+        description=(
+            "GoPro HERO (2024) bike/car/walk mount default: GoPro Wide 16:9 lens, 0.25s smoothness, "
+            "FOV 1.0, Dynamic zoom (6.0s speed, 120% cap), Horizon Lock On, ~50 Mbps H.265"
+        ),
         shakiness=7,
         accuracy=15,
         smoothing=30,
@@ -78,27 +86,62 @@ STABILIZATION_PRESETS: Dict[str, StabilizationPreset] = {
         optzoom=2,
         sharpen=False,
         engine="gyroflow",
-        gyroflow_smoothness=0.55,
+        gyroflow_smoothness=0.25,
+        gyroflow_fov=1.0,
         gyroflow_zoom_mode="dynamic",
-        gyroflow_max_zoom=130,
-        gyroflow_horizon_lock="banked",
+        gyroflow_zoom_speed=6.0,
+        gyroflow_max_zoom=120,
+        gyroflow_horizon_lock="full",
+        gyroflow_lens_profile_mode="gopro_hero_2024_wide",
+        gyroflow_4k_downscale_1440p="auto",
+        gyroflow_optical_fallback=True,
+    ),
+    "gyroflow_trail": StabilizationPreset(
+        id="gyroflow_trail",
+        name="Gyroflow Trail / Action (0.15s)",
+        description=(
+            "GoPro HERO (2024) handheld, trail & banked lean default: GoPro Wide 16:9 lens, 0.15s smoothness "
+            "(minimal 16:9 crop), FOV 1.0, Dynamic zoom (6.0s), Horizon Lock Off"
+        ),
+        shakiness=7,
+        accuracy=15,
+        smoothing=24,
+        zoom=4,
+        optzoom=2,
+        sharpen=False,
+        engine="gyroflow",
+        gyroflow_smoothness=0.15,
+        gyroflow_fov=1.0,
+        gyroflow_zoom_mode="dynamic",
+        gyroflow_zoom_speed=6.0,
+        gyroflow_max_zoom=120,
+        gyroflow_horizon_lock="off",
+        gyroflow_lens_profile_mode="gopro_hero_2024_wide",
+        gyroflow_4k_downscale_1440p="auto",
         gyroflow_optical_fallback=True,
     ),
     "gyroflow_horizon": StabilizationPreset(
         id="gyroflow_horizon",
-        name="Gyroflow Horizon Lock",
-        description="Bundled Gyroflow CLI with full 100% locked horizon + GoPro lens undistortion & dynamic zoom",
+        name="Gyroflow Banked Auto (0.20s)",
+        description=(
+            "GoPro HERO (2024) cycling cornering mode: GoPro Wide 16:9 lens, 0.20s smoothness, "
+            "Dynamic zoom (6.0s), automatic banked-turn horizon leveling"
+        ),
         shakiness=8,
         accuracy=15,
-        smoothing=32,
-        zoom=6,
+        smoothing=30,
+        zoom=5,
         optzoom=2,
         sharpen=False,
         engine="gyroflow",
-        gyroflow_smoothness=0.65,
+        gyroflow_smoothness=0.20,
+        gyroflow_fov=1.0,
         gyroflow_zoom_mode="dynamic",
-        gyroflow_max_zoom=135,
-        gyroflow_horizon_lock="full",
+        gyroflow_zoom_speed=6.0,
+        gyroflow_max_zoom=120,
+        gyroflow_horizon_lock="banked",
+        gyroflow_lens_profile_mode="gopro_hero_2024_wide",
+        gyroflow_4k_downscale_1440p="auto",
         gyroflow_optical_fallback=True,
     ),
     "cycling_road": StabilizationPreset(
@@ -178,11 +221,16 @@ class StabilizationSettings:
     sharpen: bool = True
     engine: str = "vidstab"  # "gyroflow", "vidstab" (2-pass), or "deshake" (1-pass)
     use_hevc_hwaccel: bool = True  # Use -hwaccel auto for fast HEVC/4K analysis & GPU decode
-    # Gyroflow CLI options
-    gyroflow_smoothness: float = 0.55  # 0.05..1.0
+    # Gyroflow CLI options (GoPro HERO 2024 tuned defaults)
+    gyroflow_smoothness: float = 0.25  # 0.05..1.0 (0.15s trail/handheld, 0.25s mounted glides)
+    gyroflow_fov: float = 1.0  # Keep FOV at 1.0 for 16:9 GoPro HERO clips
     gyroflow_zoom_mode: str = "dynamic"  # "dynamic", "static", "none"
-    gyroflow_max_zoom: int = 130  # 105..180 %
-    gyroflow_horizon_lock: str = "banked"  # "off", "banked", "full"
+    gyroflow_zoom_speed: float = 6.0  # 1.0..10.0s (5-7s recommended breathing crop)
+    gyroflow_max_zoom: int = 120  # 105..180 % (>120% on 4K auto-scales to 2560x1440)
+    gyroflow_horizon_lock: str = "full"  # "full" (On), "banked" (Auto), "off" (Off)
+    gyroflow_lens_profile_mode: str = "gopro_hero_2024_wide"  # "gopro_hero_2024_wide", "auto", "custom"
+    gyroflow_lens_profile_path: Optional[str] = None
+    gyroflow_4k_downscale_1440p: str = "auto"  # "auto", "always", "off"
     gyroflow_optical_fallback: bool = True  # --optical-correction 50 (works even without gyro!)
     gyroflow_preset_path: Optional[str] = None
     gyroflow_custom_bin: Optional[str] = None
@@ -201,9 +249,13 @@ class StabilizationSettings:
         self.sharpen = p.sharpen
         self.engine = p.engine
         self.gyroflow_smoothness = p.gyroflow_smoothness
+        self.gyroflow_fov = p.gyroflow_fov
         self.gyroflow_zoom_mode = p.gyroflow_zoom_mode
+        self.gyroflow_zoom_speed = p.gyroflow_zoom_speed
         self.gyroflow_max_zoom = p.gyroflow_max_zoom
         self.gyroflow_horizon_lock = p.gyroflow_horizon_lock
+        self.gyroflow_lens_profile_mode = p.gyroflow_lens_profile_mode
+        self.gyroflow_4k_downscale_1440p = p.gyroflow_4k_downscale_1440p
         self.gyroflow_optical_fallback = p.gyroflow_optical_fallback
 
     def to_dict(self) -> dict:
@@ -219,9 +271,14 @@ class StabilizationSettings:
             "engine": self.engine,
             "use_hevc_hwaccel": self.use_hevc_hwaccel,
             "gyroflow_smoothness": round(float(self.gyroflow_smoothness), 3),
+            "gyroflow_fov": round(float(self.gyroflow_fov), 3),
             "gyroflow_zoom_mode": self.gyroflow_zoom_mode,
+            "gyroflow_zoom_speed": round(float(self.gyroflow_zoom_speed), 2),
             "gyroflow_max_zoom": int(self.gyroflow_max_zoom),
             "gyroflow_horizon_lock": self.gyroflow_horizon_lock,
+            "gyroflow_lens_profile_mode": self.gyroflow_lens_profile_mode,
+            "gyroflow_lens_profile_path": self.gyroflow_lens_profile_path,
+            "gyroflow_4k_downscale_1440p": self.gyroflow_4k_downscale_1440p,
             "gyroflow_optical_fallback": bool(self.gyroflow_optical_fallback),
             "gyroflow_preset_path": self.gyroflow_preset_path,
             "gyroflow_custom_bin": self.gyroflow_custom_bin,
@@ -232,9 +289,15 @@ class StabilizationSettings:
         zoom_mode = str(data.get("gyroflow_zoom_mode", "dynamic"))
         if zoom_mode not in ("dynamic", "static", "none"):
             zoom_mode = "dynamic"
-        hlock = str(data.get("gyroflow_horizon_lock", "banked"))
+        hlock = str(data.get("gyroflow_horizon_lock", "full"))
         if hlock not in ("off", "banked", "full"):
-            hlock = "banked"
+            hlock = "full"
+        lens_mode = str(data.get("gyroflow_lens_profile_mode", "gopro_hero_2024_wide"))
+        if lens_mode not in ("gopro_hero_2024_wide", "auto", "custom"):
+            lens_mode = "gopro_hero_2024_wide"
+        ds_mode = str(data.get("gyroflow_4k_downscale_1440p", "auto"))
+        if ds_mode not in ("auto", "always", "off"):
+            ds_mode = "auto"
         return cls(
             enabled=bool(data.get("enabled", False)),
             preset=str(data.get("preset", "off")),
@@ -246,10 +309,15 @@ class StabilizationSettings:
             sharpen=bool(data.get("sharpen", True)),
             engine=str(data.get("engine", "vidstab")),
             use_hevc_hwaccel=bool(data.get("use_hevc_hwaccel", True)),
-            gyroflow_smoothness=max(0.05, min(1.0, float(data.get("gyroflow_smoothness", 0.55)))),
+            gyroflow_smoothness=max(0.05, min(1.0, float(data.get("gyroflow_smoothness", 0.25)))),
+            gyroflow_fov=max(0.5, min(2.0, float(data.get("gyroflow_fov", 1.0)))),
             gyroflow_zoom_mode=zoom_mode,
-            gyroflow_max_zoom=max(105, min(180, int(data.get("gyroflow_max_zoom", 130)))),
+            gyroflow_zoom_speed=max(1.0, min(10.0, float(data.get("gyroflow_zoom_speed", 6.0)))),
+            gyroflow_max_zoom=max(105, min(180, int(data.get("gyroflow_max_zoom", 120)))),
             gyroflow_horizon_lock=hlock,
+            gyroflow_lens_profile_mode=lens_mode,
+            gyroflow_lens_profile_path=data.get("gyroflow_lens_profile_path") or None,
+            gyroflow_4k_downscale_1440p=ds_mode,
             gyroflow_optical_fallback=bool(data.get("gyroflow_optical_fallback", True)),
             gyroflow_preset_path=data.get("gyroflow_preset_path") or None,
             gyroflow_custom_bin=data.get("gyroflow_custom_bin") or None,
@@ -754,6 +822,36 @@ def analyze_clip_stabilization(
 # ======================================================================
 
 
+def resolve_gyroflow_lens_profile(settings: StabilizationSettings) -> Optional[Path]:
+    """Return the lens profile JSON path to pass to Gyroflow CLI, or None for automatic detection."""
+    mode = settings.gyroflow_lens_profile_mode
+    if mode == "auto":
+        return None
+    if mode == "custom" and settings.gyroflow_lens_profile_path:
+        custom = Path(settings.gyroflow_lens_profile_path)
+        if custom.is_file():
+            return custom
+    if mode == "gopro_hero_2024_wide":
+        return get_default_gopro_hero_2024_lens_profile()
+    return None
+
+
+def should_downscale_gyroflow_4k_to_1440p(
+    settings: StabilizationSettings,
+    source_width: int = 0,
+    source_height: int = 0,
+) -> bool:
+    """Return True if Gyroflow should export a 4K clip at 2560x1440 to avoid upscaling cropped pixels."""
+    is_4k = source_width >= 3840 or source_height >= 2160
+    if not is_4k:
+        return False
+    if settings.gyroflow_4k_downscale_1440p == "always":
+        return True
+    if settings.gyroflow_4k_downscale_1440p == "auto":
+        return int(settings.gyroflow_max_zoom) > 120
+    return False
+
+
 def get_gyroflow_cache_path(
     source_path: str | Path,
     settings: StabilizationSettings,
@@ -776,11 +874,16 @@ def get_gyroflow_cache_path(
         except OSError:
             preset_sig = f"|preset={settings.gyroflow_preset_path}"
 
+    lens_sig = f"|lens={settings.gyroflow_lens_profile_mode}"
+    if settings.gyroflow_lens_profile_mode == "custom" and settings.gyroflow_lens_profile_path:
+        lens_sig += f":{settings.gyroflow_lens_profile_path}"
+
     key = (
-        f"{file_sig}|sm={settings.gyroflow_smoothness:.3f}"
-        f"|zm={settings.gyroflow_zoom_mode}|mz={settings.gyroflow_max_zoom}"
-        f"|hl={settings.gyroflow_horizon_lock}|opt={int(settings.gyroflow_optical_fallback)}"
-        f"{preset_sig}"
+        f"{file_sig}|sm={settings.gyroflow_smoothness:.3f}|fov={settings.gyroflow_fov:.3f}"
+        f"|zm={settings.gyroflow_zoom_mode}|zs={settings.gyroflow_zoom_speed:.2f}"
+        f"|mz={settings.gyroflow_max_zoom}|hl={settings.gyroflow_horizon_lock}"
+        f"|ds={settings.gyroflow_4k_downscale_1440p}|opt={int(settings.gyroflow_optical_fallback)}"
+        f"{lens_sig}{preset_sig}"
     )
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
     target_dir = cache_dir or get_gyroflow_cache_dir()
@@ -789,10 +892,20 @@ def get_gyroflow_cache_path(
 
 
 def build_gyroflow_preset_dict(settings: StabilizationSettings) -> dict:
-    """Build a Gyroflow v1.7 JSON preset dict matching TelemetryStudio stabilization settings."""
-    zoom_mode_map = {"none": 0, "dynamic": 1, "static": 2}
-    zm_code = zoom_mode_map.get(settings.gyroflow_zoom_mode, 1)
-    zoom_win = 4.0 if zm_code == 1 else (0.0 if zm_code == 2 else 0.0)
+    """Build a Gyroflow v1.7 JSON preset dict matching GoPro HERO (2024) tuned settings.
+
+    Verified against Gyroflow v1.7 Stabilization.qml:
+      - `adaptive_zoom_window > 0` selects Dynamic zoom with that speed in seconds (5-7s recommended).
+      - `adaptive_zoom_window == -1.0` selects Static crop.
+      - `adaptive_zoom_window == 0.0` selects No zoom.
+      - `adaptive_zoom_method == 1` selects Envelope follower (smooth breathing crop).
+    """
+    if settings.gyroflow_zoom_mode == "dynamic":
+        zoom_win = round(max(1.0, min(10.0, float(settings.gyroflow_zoom_speed))), 2)
+    elif settings.gyroflow_zoom_mode == "static":
+        zoom_win = -1.0
+    else:
+        zoom_win = 0.0
 
     if settings.gyroflow_horizon_lock == "full":
         h_amount = 100.0
@@ -807,7 +920,7 @@ def build_gyroflow_preset_dict(settings: StabilizationSettings) -> dict:
     return {
         "version": 4,
         "stabilization": {
-            "fov": 1.0,
+            "fov": round(max(0.5, min(2.0, float(settings.gyroflow_fov))), 3),
             "method": "Default",
             "smoothing_params": [
                 {
@@ -816,7 +929,7 @@ def build_gyroflow_preset_dict(settings: StabilizationSettings) -> dict:
                 }
             ],
             "adaptive_zoom_window": zoom_win,
-            "adaptive_zoom_method": zm_code,
+            "adaptive_zoom_method": 1,
             "max_zoom": float(max(105, min(180, int(settings.gyroflow_max_zoom)))),
             "horizon_lock_amount": h_amount,
             "automatic_lock": auto_lock,
@@ -829,21 +942,23 @@ def build_gyroflow_command(
     output_path: str | Path,
     settings: StabilizationSettings,
     source_bitrate_kbps: int = 0,
+    source_width: int = 0,
+    source_height: int = 0,
     use_gpu: bool = True,
     gyroflow_bin: Optional[str] = None,
     preset_file: Optional[Path] = None,
 ) -> List[str]:
-    """Build a Gyroflow v1.7+ CLI command line using HEVC output and audio copy."""
+    """Build a Gyroflow v1.7+ CLI command line using HEVC output, GoPro lens profile, and audio copy."""
     exe = gyroflow_bin or get_gyroflow_path(settings.gyroflow_custom_bin)
     out_p = Path(output_path).resolve()
 
-    # Keep high mezzanine quality matching source so TelemetryStudio's final overlay export stays crisp
+    # Match GoPro HERO (2024)'s ~50 Mbps H.265 source bitrate 1:1 (avoid bloating file sizes)
     if source_bitrate_kbps > 0:
-        target_mbps = max(16.0, min(85.0, round((source_bitrate_kbps / 1000.0) * 1.15, 1)))
+        target_mbps = max(15.0, min(65.0, round(source_bitrate_kbps / 1000.0, 1)))
     else:
-        target_mbps = 35.0
+        target_mbps = 50.0
 
-    out_params = {
+    out_params: dict = {
         "codec": "H.265/HEVC",
         "output_path": str(out_p),
         "bitrate": target_mbps,
@@ -851,15 +966,28 @@ def build_gyroflow_command(
         "audio": True,
         "audio_codec": "Copy",
     }
+    if should_downscale_gyroflow_4k_to_1440p(settings, source_width=source_width, source_height=source_height):
+        out_params["output_width"] = 2560
+        out_params["output_height"] = 1440
 
     cmd: List[str] = [
         exe,
         str(Path(source_path).resolve()),
-        "-f",
-        "--stdout-progress",
-        "-p",
-        json.dumps(out_params),
     ]
+
+    # Pass explicit lens profile JSON as positional arg (e.g. GoPro HERO 2024 Wide 16:9)
+    lens_path = resolve_gyroflow_lens_profile(settings)
+    if lens_path is not None and lens_path.is_file():
+        cmd.append(str(lens_path.resolve()))
+
+    cmd.extend(
+        [
+            "-f",
+            "--stdout-progress",
+            "-p",
+            json.dumps(out_params),
+        ]
+    )
 
     if settings.gyroflow_preset_path and Path(settings.gyroflow_preset_path).is_file():
         cmd.extend(["--preset", str(Path(settings.gyroflow_preset_path).resolve())])
@@ -962,6 +1090,8 @@ def stabilize_clip_gyroflow(
     source_path: str | Path,
     settings: StabilizationSettings,
     source_bitrate_kbps: int = 0,
+    source_width: int = 0,
+    source_height: int = 0,
     cache_dir: Optional[Path] = None,
     gyroflow_bin: Optional[str] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -998,6 +1128,8 @@ def stabilize_clip_gyroflow(
                 output_path=tmp_out,
                 settings=settings,
                 source_bitrate_kbps=source_bitrate_kbps,
+                source_width=source_width,
+                source_height=source_height,
                 use_gpu=use_gpu,
                 gyroflow_bin=exe,
                 preset_file=None if settings.gyroflow_preset_path else preset_tmp,
