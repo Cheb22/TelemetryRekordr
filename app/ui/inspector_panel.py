@@ -31,7 +31,7 @@ from app.color_grader import COLOR_PRESETS, ColorGradeSettings
 from app.exporter import EXPORT_PRESETS, QUALITY_MODES, ExportProgress, ExportSettings
 from app.fit_parser import TelemetrySample, TelemetrySeries
 from app.gauge_layout import GAUGE_DISPLAY_NAMES, GAUGE_KINDS, OVERLAY_THEMES, GaugeLayout
-from app.paths import get_luts_dir, get_user_presets_dir
+from app.paths import get_gyroflow_path, get_luts_dir, get_user_presets_dir, has_gyroflow
 from app.stabilizer import STABILIZATION_PRESETS, StabilizationSettings
 from app.timeline import AudioTrack
 from app.ui.sync_map_widget import SyncMapWidget
@@ -141,9 +141,11 @@ class InspectorPanel(QTabWidget):
         steps_v.setSpacing(7)
 
         self._wf_labels: Dict[str, QLabel] = {}
+        default_stab_preset = "gyroflow_cycling" if has_gyroflow() else "cycling_road"
+        default_stab_btn = "Gyroflow" if has_gyroflow() else "Cycling Smooth"
         step_defs = [
             ("clips", "1. Import GoPro Footage", "Import…", lambda: self.import_videos_requested.emit()),
-            ("stab", "2. Stabilize Footage", "Cycling Smooth", lambda: self._on_stab_preset_clicked("cycling_road")),
+            ("stab", "2. Stabilize Footage", default_stab_btn, lambda: self._on_stab_preset_clicked(default_stab_preset)),
             ("fit", "3. Sync .fit Telemetry", "Sync Tab →", lambda: self.setCurrentIndex(1)),
             ("style", "4. Overlay Style & Grade", "Colour Tab →", lambda: self.setCurrentIndex(2)),
             ("music", "5. Mix MP3 Background Audio", "Add MP3…", lambda: self.music_import_requested.emit()),
@@ -165,14 +167,14 @@ class InspectorPanel(QTabWidget):
 
         vbox.addWidget(grp_steps)
 
-        # GoPro-Like Image Stabilization Studio
-        grp_stab = QGroupBox("Cycling Video Stabilization (vidstab)")
+        # Cycling Stabilization Studio (Gyroflow CLI + FFmpeg vidstab)
+        grp_stab = QGroupBox("Cycling Video Stabilization (Gyroflow / vidstab)")
         stab_v = QVBoxLayout(grp_stab)
         stab_v.setSpacing(9)
 
         hint = QLabel(
-            "2-pass FFmpeg vidstabdetect + vidstabtransform (Gaussian smoothing & hardware HEVC decode). "
-            "Edit preview uses fast downscaled smoothing; Export applies full-resolution 2-pass stabilization."
+            "Use bundled Gyroflow CLI for GoPro gyroscope + lens undistortion + horizon lock, "
+            "or FFmpeg 2-pass vidstab for optical stabilization on any camera."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
@@ -182,10 +184,12 @@ class InspectorPanel(QTabWidget):
         stab_grid.setSpacing(7)
         accents = {
             "off": "#64748b",
+            "gyroflow_cycling": "#6366f1",
+            "gyroflow_horizon": "#22d3ee",
             "cycling_road": "#34d399",
             "gentle": "#38bdf8",
             "hypersmooth": "#818cf8",
-            "boost": "#22d3ee",
+            "boost": "#a78bfa",
             "deshake_fast": "#f59e0b",
         }
         for idx, (sid, preset) in enumerate(STABILIZATION_PRESETS.items()):
@@ -200,7 +204,88 @@ class InspectorPanel(QTabWidget):
             stab_grid.addWidget(btn, idx // 2, idx % 2)
         stab_v.addLayout(stab_grid)
 
-        sform = QFormLayout()
+        # --- Gyroflow CLI Controls Container ---
+        self._gyroflow_controls = QWidget()
+        gf_v = QVBoxLayout(self._gyroflow_controls)
+        gf_v.setContentsMargins(0, 2, 0, 2)
+        gf_v.setSpacing(7)
+
+        gf_bin_row = QHBoxLayout()
+        self._lbl_gf_bin = QLabel("")
+        self._lbl_gf_bin.setWordWrap(True)
+        gf_bin_row.addWidget(self._lbl_gf_bin, 1)
+        btn_gf_bin = QPushButton("Gyroflow…")
+        btn_gf_bin.setFixedHeight(24)
+        btn_gf_bin.setStyleSheet("QPushButton { padding: 2px 8px; font-size: 11px; }")
+        btn_gf_bin.setToolTip("Optional: browse to a custom Gyroflow.exe binary")
+        btn_gf_bin.clicked.connect(self._on_pick_gyroflow_bin)
+        gf_bin_row.addWidget(btn_gf_bin)
+        gf_v.addLayout(gf_bin_row)
+
+        gf_form = QFormLayout()
+        gf_form.setSpacing(7)
+
+        self._slider_gf_smooth = QSlider(Qt.Horizontal)
+        self._slider_gf_smooth.setRange(5, 100)
+        self._slider_gf_smooth.setValue(55)
+        self._lbl_gf_smooth = QLabel("0.55")
+        self._lbl_gf_smooth.setFixedWidth(46)
+        self._lbl_gf_smooth.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._slider_gf_smooth.valueChanged.connect(self._on_stab_sliders_changed)
+        gf_form.addRow("Smoothness:", self._pair_slider(self._slider_gf_smooth, self._lbl_gf_smooth))
+
+        self._combo_gf_horizon = QComboBox()
+        self._combo_gf_horizon.addItem("Banked Turns (Cycling Auto)", "banked")
+        self._combo_gf_horizon.addItem("Full 100% Horizon Lock", "full")
+        self._combo_gf_horizon.addItem("Horizon Lock Off", "off")
+        self._combo_gf_horizon.currentIndexChanged.connect(self._on_stab_sliders_changed)
+        gf_form.addRow("Horizon Lock:", self._combo_gf_horizon)
+
+        self._combo_gf_zoom_mode = QComboBox()
+        self._combo_gf_zoom_mode.addItem("Dynamic Zoom (Recommended)", "dynamic")
+        self._combo_gf_zoom_mode.addItem("Static Zoom (Fixed Crop)", "static")
+        self._combo_gf_zoom_mode.addItem("No Zoom", "none")
+        self._combo_gf_zoom_mode.currentIndexChanged.connect(self._on_stab_sliders_changed)
+        gf_form.addRow("Zoom Mode:", self._combo_gf_zoom_mode)
+
+        self._slider_gf_max_zoom = QSlider(Qt.Horizontal)
+        self._slider_gf_max_zoom.setRange(105, 180)
+        self._slider_gf_max_zoom.setValue(130)
+        self._lbl_gf_max_zoom = QLabel("130%")
+        self._lbl_gf_max_zoom.setFixedWidth(46)
+        self._lbl_gf_max_zoom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._slider_gf_max_zoom.valueChanged.connect(self._on_stab_sliders_changed)
+        gf_form.addRow("Zoom Limit:", self._pair_slider(self._slider_gf_max_zoom, self._lbl_gf_max_zoom))
+
+        self._chk_gf_optical = QCheckBox("Optical correction fallback (works even without gyro)")
+        self._chk_gf_optical.setChecked(True)
+        self._chk_gf_optical.setToolTip(
+            "Passes --optical-correction 50 to Gyroflow 1.7+: refines gyro sync and stabilizes clips lacking gyro metadata"
+        )
+        self._chk_gf_optical.toggled.connect(self._on_stab_sliders_changed)
+        gf_form.addRow("", self._chk_gf_optical)
+
+        gf_pre_row = QHBoxLayout()
+        self._edit_gf_preset = QLineEdit()
+        self._edit_gf_preset.setPlaceholderText("Optional .gyroflow preset…")
+        self._edit_gf_preset.setReadOnly(True)
+        gf_pre_row.addWidget(self._edit_gf_preset, 1)
+        btn_gf_pre = QPushButton("Load…")
+        btn_gf_pre.clicked.connect(self._on_pick_gyroflow_preset)
+        gf_pre_row.addWidget(btn_gf_pre)
+        btn_gf_pre_clr = QPushButton("×")
+        btn_gf_pre_clr.setFixedWidth(26)
+        btn_gf_pre_clr.clicked.connect(self._on_clear_gyroflow_preset)
+        gf_pre_row.addWidget(btn_gf_pre_clr)
+        gf_form.addRow("Preset File:", gf_pre_row)
+
+        gf_v.addLayout(gf_form)
+        stab_v.addWidget(self._gyroflow_controls)
+
+        # --- FFmpeg vidstab / deshake Controls Container ---
+        self._vidstab_controls = QWidget()
+        sform = QFormLayout(self._vidstab_controls)
+        sform.setContentsMargins(0, 2, 0, 2)
         sform.setSpacing(8)
 
         self._slider_stab_shakiness = QSlider(Qt.Horizontal)
@@ -245,19 +330,20 @@ class InspectorPanel(QTabWidget):
         self._slider_stab_zoom.valueChanged.connect(self._on_stab_sliders_changed)
         sform.addRow("Edge Crop/Zoom:", self._pair_slider(self._slider_stab_zoom, self._lbl_stab_zoom))
 
-        self._chk_stab_hevc_hwaccel = QCheckBox("Hardware HEVC decode during analysis (-hwaccel auto)")
-        self._chk_stab_hevc_hwaccel.setChecked(True)
-        self._chk_stab_hevc_hwaccel.setToolTip(
-            "Accelerates Pass 1 motion analysis on GoPro HEVC footage using GPU decode, with automatic CPU fallback"
-        )
-        self._chk_stab_hevc_hwaccel.toggled.connect(self._on_stab_sliders_changed)
-        sform.addRow("", self._chk_stab_hevc_hwaccel)
-
         self._chk_stab_sharpen = QCheckBox("Post-stabilize crispness (subtle unsharp)")
         self._chk_stab_sharpen.setChecked(True)
         self._chk_stab_sharpen.toggled.connect(self._on_stab_sliders_changed)
         sform.addRow("", self._chk_stab_sharpen)
-        stab_v.addLayout(sform)
+        stab_v.addWidget(self._vidstab_controls)
+
+        # Shared GPU / HEVC decode option
+        self._chk_stab_hevc_hwaccel = QCheckBox("GPU / Hardware HEVC acceleration (default)")
+        self._chk_stab_hevc_hwaccel.setChecked(True)
+        self._chk_stab_hevc_hwaccel.setToolTip(
+            "Uses GPU acceleration in Gyroflow CLI and -hwaccel auto HEVC decode in vidstab Pass 1, with automatic CPU fallback"
+        )
+        self._chk_stab_hevc_hwaccel.toggled.connect(self._on_stab_sliders_changed)
+        stab_v.addWidget(self._chk_stab_hevc_hwaccel)
 
         self._stab_progress = QProgressBar()
         self._stab_progress.setRange(0, 1000)
@@ -265,7 +351,7 @@ class InspectorPanel(QTabWidget):
         self._stab_progress.setVisible(False)
         stab_v.addWidget(self._stab_progress)
 
-        self._lbl_stab_status = QLabel("Stabilization Off — pick a preset or click Auto-Detect Shake")
+        self._lbl_stab_status = QLabel("Stabilization Off — pick Gyroflow or a cycling preset above")
         self._lbl_stab_status.setWordWrap(True)
         self._lbl_stab_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
         stab_v.addWidget(self._lbl_stab_status)
@@ -283,7 +369,7 @@ class InspectorPanel(QTabWidget):
         self._btn_stab_analyze = QPushButton("Analyze Clips (HEVC)")
         self._btn_stab_analyze.setProperty("accent", "true")
         self._btn_stab_analyze.setToolTip(
-            "Pre-compute full Pass 1 motion vectors (.trf) with hardware HEVC decode for export"
+            "Pre-render Gyroflow stabilized cache or compute vidstab Pass 1 motion vectors for instant preview & export"
         )
         self._btn_stab_analyze.clicked.connect(self.stabilize_analyze_requested.emit)
         an_row.addWidget(self._btn_stab_analyze, 2)
@@ -805,27 +891,7 @@ class InspectorPanel(QTabWidget):
                 self._gopro_volume = gopro_volume
 
             # Workflow / Stabilization tab
-            for sid, btn in self._stab_buttons.items():
-                btn.setChecked(sid == self._stabilization.preset)
-            self._slider_stab_shakiness.setValue(self._stabilization.shakiness)
-            self._lbl_stab_shakiness.setText(f"{self._stabilization.shakiness} / 10")
-            self._slider_stab_accuracy.setValue(self._stabilization.accuracy)
-            self._lbl_stab_accuracy.setText(f"{self._stabilization.accuracy} / 15")
-            self._slider_stab_smooth.setValue(self._stabilization.smoothing)
-            self._lbl_stab_smooth.setText(f"{self._stabilization.smoothing} fr")
-            self._slider_stab_zoom.setValue(self._stabilization.zoom)
-            self._lbl_stab_zoom.setText(f"{self._stabilization.zoom}%")
-            self._chk_stab_hevc_hwaccel.setChecked(self._stabilization.use_hevc_hwaccel)
-            self._chk_stab_sharpen.setChecked(self._stabilization.sharpen)
-            stab_on = self._stabilization.enabled
-            is_vidstab = self._stabilization.engine == "vidstab"
-            self._slider_stab_shakiness.setEnabled(stab_on)
-            self._slider_stab_accuracy.setEnabled(stab_on and is_vidstab)
-            self._slider_stab_smooth.setEnabled(stab_on)
-            self._slider_stab_zoom.setEnabled(stab_on)
-            self._chk_stab_hevc_hwaccel.setEnabled(stab_on and is_vidstab)
-            self._chk_stab_sharpen.setEnabled(stab_on)
-            self._btn_stab_analyze.setEnabled(stab_on and is_vidstab)
+            self._sync_stabilization_controls()
 
             # Telemetry tab
             self._spin_offset.setValue(offset_s)
@@ -938,9 +1004,8 @@ class InspectorPanel(QTabWidget):
     def set_stabilization_status(self, text: str, progress: Optional[float] = None, running: bool = False) -> None:
         self._lbl_stab_status.setText(text)
         self._btn_stab_detect_shake.setEnabled(not running)
-        self._btn_stab_analyze.setEnabled(
-            (not running) and self._stabilization.enabled and self._stabilization.engine == "vidstab"
-        )
+        can_pre = self._stabilization.enabled and self._stabilization.engine in ("vidstab", "gyroflow")
+        self._btn_stab_analyze.setEnabled((not running) and can_pre)
         self._btn_stab_cancel.setEnabled(running)
         if progress is not None:
             self._stab_progress.setVisible(True)
@@ -1050,31 +1115,72 @@ class InspectorPanel(QTabWidget):
     # ------------------------------------------------------------------
     # Internal Event Handlers
     # ------------------------------------------------------------------
+    def _sync_stabilization_controls(self) -> None:
+        """Sync all Gyroflow and vidstab widgets from self._stabilization (caller sets _syncing)."""
+        stab = self._stabilization
+        for sid, btn in self._stab_buttons.items():
+            btn.setChecked(sid == stab.preset)
+
+        is_gf = stab.engine == "gyroflow"
+        is_vidstab = stab.engine == "vidstab"
+        stab_on = stab.enabled
+
+        # Toggle visible parameter pane cleanly
+        self._gyroflow_controls.setVisible(is_gf)
+        self._vidstab_controls.setVisible(not is_gf)
+
+        # Gyroflow binary status badge
+        if has_gyroflow(stab.gyroflow_custom_bin):
+            gf_exe = Path(get_gyroflow_path(stab.gyroflow_custom_bin))
+            self._lbl_gf_bin.setText(f"✓ Gyroflow CLI ready ({gf_exe.name})")
+            self._lbl_gf_bin.setStyleSheet("color: #34d399; font-size: 11px; font-weight: 600;")
+        else:
+            self._lbl_gf_bin.setText("Gyroflow.exe not found (will use vidstab or browse →)")
+            self._lbl_gf_bin.setStyleSheet("color: #f59e0b; font-size: 11px;")
+
+        # Gyroflow widgets
+        self._slider_gf_smooth.setValue(int(round(stab.gyroflow_smoothness * 100)))
+        self._lbl_gf_smooth.setText(f"{stab.gyroflow_smoothness:.2f}")
+        h_idx = self._combo_gf_horizon.findData(stab.gyroflow_horizon_lock)
+        if h_idx >= 0:
+            self._combo_gf_horizon.setCurrentIndex(h_idx)
+        z_idx = self._combo_gf_zoom_mode.findData(stab.gyroflow_zoom_mode)
+        if z_idx >= 0:
+            self._combo_gf_zoom_mode.setCurrentIndex(z_idx)
+        self._slider_gf_max_zoom.setValue(stab.gyroflow_max_zoom)
+        self._lbl_gf_max_zoom.setText(f"{stab.gyroflow_max_zoom}%")
+        self._chk_gf_optical.setChecked(stab.gyroflow_optical_fallback)
+        self._edit_gf_preset.setText(stab.gyroflow_preset_path or "")
+
+        # vidstab / deshake widgets
+        self._slider_stab_shakiness.setValue(stab.shakiness)
+        self._lbl_stab_shakiness.setText(f"{stab.shakiness} / 10")
+        self._slider_stab_accuracy.setValue(stab.accuracy)
+        self._lbl_stab_accuracy.setText(f"{stab.accuracy} / 15")
+        self._slider_stab_smooth.setValue(stab.smoothing)
+        self._lbl_stab_smooth.setText(f"{stab.smoothing} fr")
+        self._slider_stab_zoom.setValue(stab.zoom)
+        self._lbl_stab_zoom.setText(f"{stab.zoom}%")
+        self._chk_stab_sharpen.setChecked(stab.sharpen)
+        self._chk_stab_hevc_hwaccel.setChecked(stab.use_hevc_hwaccel)
+
+        self._slider_stab_shakiness.setEnabled(stab_on)
+        self._slider_stab_accuracy.setEnabled(stab_on and is_vidstab)
+        self._slider_stab_smooth.setEnabled(stab_on)
+        self._slider_stab_zoom.setEnabled(stab_on)
+        self._chk_stab_sharpen.setEnabled(stab_on)
+        self._chk_stab_hevc_hwaccel.setEnabled(stab_on and (is_vidstab or is_gf))
+
+        self._btn_stab_analyze.setText(
+            "Stabilize Clips (Gyroflow)" if is_gf else "Analyze Clips (HEVC)"
+        )
+        self._btn_stab_analyze.setEnabled(stab_on and (is_vidstab or is_gf))
+
     def _on_stab_preset_clicked(self, preset_id: str) -> None:
         self._stabilization.apply_preset(preset_id)
         self._syncing = True
         try:
-            for sid, btn in self._stab_buttons.items():
-                btn.setChecked(sid == preset_id)
-            self._slider_stab_shakiness.setValue(self._stabilization.shakiness)
-            self._lbl_stab_shakiness.setText(f"{self._stabilization.shakiness} / 10")
-            self._slider_stab_accuracy.setValue(self._stabilization.accuracy)
-            self._lbl_stab_accuracy.setText(f"{self._stabilization.accuracy} / 15")
-            self._slider_stab_smooth.setValue(self._stabilization.smoothing)
-            self._lbl_stab_smooth.setText(f"{self._stabilization.smoothing} fr")
-            self._slider_stab_zoom.setValue(self._stabilization.zoom)
-            self._lbl_stab_zoom.setText(f"{self._stabilization.zoom}%")
-            self._chk_stab_hevc_hwaccel.setChecked(self._stabilization.use_hevc_hwaccel)
-            self._chk_stab_sharpen.setChecked(self._stabilization.sharpen)
-            stab_on = self._stabilization.enabled
-            is_vidstab = self._stabilization.engine == "vidstab"
-            self._slider_stab_shakiness.setEnabled(stab_on)
-            self._slider_stab_accuracy.setEnabled(stab_on and is_vidstab)
-            self._slider_stab_smooth.setEnabled(stab_on)
-            self._slider_stab_zoom.setEnabled(stab_on)
-            self._chk_stab_hevc_hwaccel.setEnabled(stab_on and is_vidstab)
-            self._chk_stab_sharpen.setEnabled(stab_on)
-            self._btn_stab_analyze.setEnabled(stab_on and is_vidstab)
+            self._sync_stabilization_controls()
         finally:
             self._syncing = False
         if self._stabilization.enabled:
@@ -1082,18 +1188,54 @@ class InspectorPanel(QTabWidget):
         self.stabilization_changed.emit()
 
     def _on_stab_sliders_changed(self) -> None:
+        self._lbl_gf_smooth.setText(f"{self._slider_gf_smooth.value() / 100.0:.2f}")
+        self._lbl_gf_max_zoom.setText(f"{self._slider_gf_max_zoom.value()}%")
         self._lbl_stab_shakiness.setText(f"{self._slider_stab_shakiness.value()} / 10")
         self._lbl_stab_accuracy.setText(f"{self._slider_stab_accuracy.value()} / 15")
         self._lbl_stab_smooth.setText(f"{self._slider_stab_smooth.value()} fr")
         self._lbl_stab_zoom.setText(f"{self._slider_stab_zoom.value()}%")
         if self._syncing:
             return
+        self._stabilization.gyroflow_smoothness = self._slider_gf_smooth.value() / 100.0
+        self._stabilization.gyroflow_horizon_lock = str(self._combo_gf_horizon.currentData() or "banked")
+        self._stabilization.gyroflow_zoom_mode = str(self._combo_gf_zoom_mode.currentData() or "dynamic")
+        self._stabilization.gyroflow_max_zoom = self._slider_gf_max_zoom.value()
+        self._stabilization.gyroflow_optical_fallback = self._chk_gf_optical.isChecked()
         self._stabilization.shakiness = self._slider_stab_shakiness.value()
         self._stabilization.accuracy = self._slider_stab_accuracy.value()
         self._stabilization.smoothing = self._slider_stab_smooth.value()
         self._stabilization.zoom = self._slider_stab_zoom.value()
         self._stabilization.use_hevc_hwaccel = self._chk_stab_hevc_hwaccel.isChecked()
         self._stabilization.sharpen = self._chk_stab_sharpen.isChecked()
+        self.stabilization_changed.emit()
+
+    def _on_pick_gyroflow_bin(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Gyroflow Executable", "", "Gyroflow (Gyroflow.exe gyroflow);;All Files (*)"
+        )
+        if not path:
+            return
+        self._stabilization.gyroflow_custom_bin = path
+        self._syncing = True
+        try:
+            self._sync_stabilization_controls()
+        finally:
+            self._syncing = False
+        self.stabilization_changed.emit()
+
+    def _on_pick_gyroflow_preset(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Gyroflow Preset (.gyroflow)", "", "Gyroflow Preset (*.gyroflow *.json)"
+        )
+        if not path:
+            return
+        self._stabilization.gyroflow_preset_path = path
+        self._edit_gf_preset.setText(path)
+        self.stabilization_changed.emit()
+
+    def _on_clear_gyroflow_preset(self) -> None:
+        self._stabilization.gyroflow_preset_path = None
+        self._edit_gf_preset.setText("")
         self.stabilization_changed.emit()
 
     def _on_theme_clicked(self, theme_id: str) -> None:

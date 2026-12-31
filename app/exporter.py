@@ -19,12 +19,13 @@ from app.fit_parser import TelemetrySample, TelemetrySeries
 from app.gauge_layout import GaugeLayout
 from app.logging_setup import log_ffmpeg_failure
 from app.overlay_renderer import OverlayRenderer
-from app.paths import get_ffmpeg_path
+from app.paths import get_ffmpeg_path, has_gyroflow
 from app.stabilizer import (
     StabilizationSettings,
     analyze_clip_stabilization,
     build_stabilize_video_filter,
     probe_stabilization_support,
+    stabilize_clip_gyroflow,
 )
 from app.timeline import Timeline
 from app.video_probe import build_encoder_args, get_encoder_profile
@@ -402,6 +403,7 @@ def build_ffmpeg_command(
     ffmpeg_bin: Optional[str] = None,
     stabilization: Optional[StabilizationSettings] = None,
     stabilization_trf_map: Optional[Dict[int, Path]] = None,
+    gyroflow_clip_map: Optional[Dict[int, Path]] = None,
 ) -> Tuple[List[str], int, int, float]:
     """Build a complete single-pass FFmpeg command line.
 
@@ -488,6 +490,7 @@ def build_ffmpeg_command(
 
     stab = stabilization if (stabilization is not None and stabilization.enabled) else None
     trf_map = stabilization_trf_map or {}
+    gf_map = gyroflow_clip_map or {}
 
     cmd = [
         ffmpeg,
@@ -505,12 +508,18 @@ def build_ffmpeg_command(
     for seg in segs:
         if export_settings.use_hwaccel:
             cmd.extend(["-hwaccel", "auto"])
-        if stab is not None and stab.engine == "vidstab" and seg.clip_index in trf_map:
+        input_src = str(gf_map[seg.clip_index]) if seg.clip_index in gf_map else seg.clip.source_path
+        if (
+            seg.clip_index not in gf_map
+            and stab is not None
+            and stab.engine == "vidstab"
+            and seg.clip_index in trf_map
+        ):
             assert seg.clip.out_point is not None
             dur_clip = max(0.1, seg.clip.out_point - seg.clip.in_point)
             cmd.extend(["-ss", f"{max(0.0, seg.clip.in_point):.4f}", "-t", f"{dur_clip:.4f}"])
             pre_trimmed_indices.add(seg.clip_index)
-        cmd.extend(["-i", seg.clip.source_path])
+        cmd.extend(["-i", input_src])
 
     next_input_idx = len(segs)
 
@@ -562,7 +571,7 @@ def build_ffmpeg_command(
         v_chain: List[str] = []
         if i not in pre_trimmed_indices:
             v_chain.append(f"trim=start={clip.in_point:.4f}:end={clip.out_point:.4f}")
-        if stab is not None:
+        if stab is not None and i not in gf_map and stab.engine != "gyroflow":
             stab_flt = build_stabilize_video_filter(stab, trf_path=trf_map.get(i))
             if stab_flt:
                 v_chain.append(stab_flt)
@@ -808,6 +817,7 @@ class VideoExporter:
         self._proc: Optional[subprocess.Popen] = None
         self._proc_lock = threading.Lock()
         self._trf_map: Dict[int, Path] = {}
+        self._gyroflow_clip_map: Dict[int, Path] = {}
 
     def cancel(self) -> None:
         """Request immediate graceful cancellation of the active export."""
@@ -857,6 +867,7 @@ class VideoExporter:
             ffmpeg_bin=self.ffmpeg_bin,
             stabilization=self.stabilization,
             stabilization_trf_map=self._trf_map,
+            gyroflow_clip_map=self._gyroflow_clip_map,
         )
 
         out_path = Path(settings.output_path)
@@ -1074,11 +1085,83 @@ class VideoExporter:
         self,
         progress_cb: Optional[Callable[[ExportProgress], None]] = None,
     ) -> Optional[ExportResult]:
-        """Run Pass 1 vidstabdetect for any clip missing a cached .trf file."""
+        """Run Pass 1 stabilization (Gyroflow CLI render or vidstabdetect) for uncached clips."""
         preset = self.export_settings.resolved_preset()
         if preset.mode != "video" or self.stabilization is None or not self.stabilization.enabled:
             return None
 
+        segs = self.timeline.segments()
+        n = len(segs)
+        total_dur = self.timeline.total_duration()
+        start_wall = time.monotonic()
+
+        # Mode A: Gyroflow CLI (GoPro GPMF gyroscope + lens profile + horizon lock)
+        if self.stabilization.engine == "gyroflow":
+            if has_gyroflow(self.stabilization.gyroflow_custom_bin):
+                done_by_src: Dict[str, Path] = {}
+                for idx, seg in enumerate(segs):
+                    if self._cancel_event.is_set():
+                        return ExportResult(
+                            success=False,
+                            output_path=self.export_settings.output_path,
+                            encoder_used=self.export_settings.encoder_name,
+                            cancelled=True,
+                            error_message="Export cancelled during Gyroflow stabilization.",
+                        )
+                    clip = seg.clip
+                    if clip.source_path in done_by_src:
+                        self._gyroflow_clip_map[seg.clip_index] = done_by_src[clip.source_path]
+                        continue
+
+                    def _gf_prog(frac: float, label: str, c_idx: int = idx) -> None:
+                        if progress_cb is not None:
+                            overall = (c_idx + frac) / float(max(1, n))
+                            progress_cb(
+                                ExportProgress(
+                                    fraction=overall * 0.45,
+                                    elapsed_s=time.monotonic() - start_wall,
+                                    encoded_time_s=0.0,
+                                    total_duration_s=total_dur,
+                                    speed_x=0.0,
+                                    status_text=f"Pass 1/2 (Gyroflow {c_idx + 1}/{n}): {label}",
+                                )
+                            )
+
+                    try:
+                        gf_path = stabilize_clip_gyroflow(
+                            source_path=clip.source_path,
+                            settings=self.stabilization,
+                            source_bitrate_kbps=clip.media_info.effective_bitrate_kbps,
+                            progress_cb=_gf_prog,
+                            cancel_check=self._cancel_event.is_set,
+                        )
+                        done_by_src[clip.source_path] = gf_path
+                        self._gyroflow_clip_map[seg.clip_index] = gf_path
+                    except Exception as exc:
+                        if self._cancel_event.is_set():
+                            return ExportResult(
+                                success=False,
+                                output_path=self.export_settings.output_path,
+                                encoder_used=self.export_settings.encoder_name,
+                                cancelled=True,
+                                error_message="Export cancelled by user.",
+                            )
+                        return ExportResult(
+                            success=False,
+                            output_path=self.export_settings.output_path,
+                            encoder_used=self.export_settings.encoder_name,
+                            error_message=f"Gyroflow stabilization failed: {exc}",
+                            stderr_tail=str(exc),
+                        )
+                return None
+
+            logger.warning(
+                "Gyroflow executable not found; falling back to 2-pass FFmpeg vidstab for export."
+            )
+            self.stabilization = StabilizationSettings.from_dict(self.stabilization.to_dict())
+            self.stabilization.engine = "vidstab"
+
+        # Mode B: FFmpeg 2-pass vidstab / 1-pass deshake
         has_vidstab, has_deshake = probe_stabilization_support(self.ffmpeg_bin)
         if self.stabilization.engine == "vidstab" and not has_vidstab:
             if has_deshake:
@@ -1092,11 +1175,6 @@ class VideoExporter:
 
         if self.stabilization.engine != "vidstab":
             return None
-
-        segs = self.timeline.segments()
-        n = len(segs)
-        total_dur = self.timeline.total_duration()
-        start_wall = time.monotonic()
 
         for idx, seg in enumerate(segs):
             if self._cancel_event.is_set():
@@ -1158,18 +1236,19 @@ class VideoExporter:
         progress_cb: Optional[Callable[[ExportProgress], None]] = None,
         fallback_confirm_cb: Optional[Callable[[str, str], bool]] = None,
     ) -> ExportResult:
-        """Run export (with optional stabilization Pass 1) and automatic GPU-to-libx264 fallback."""
+        """Run export (with optional Gyroflow or vidstab Pass 1) and automatic GPU-to-libx264 fallback."""
         stab_err = self._prepare_stabilization(progress_cb=progress_cb)
         if stab_err is not None:
             return stab_err
 
-        had_2pass = bool(self._trf_map)
+        had_2pass = bool(self._trf_map or self._gyroflow_clip_map)
+        pass1_weight = 0.45 if self._gyroflow_clip_map else 0.35
 
         def _mapped_progress(prog: ExportProgress) -> None:
             if progress_cb is None:
                 return
             if had_2pass and prog.fraction < 1.0:
-                remapped = 0.35 + prog.fraction * 0.65
+                remapped = pass1_weight + prog.fraction * (1.0 - pass1_weight)
                 progress_cb(
                     ExportProgress(
                         fraction=remapped,

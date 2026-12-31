@@ -429,3 +429,108 @@ def test_stabilized_edit_preview_playback_order_and_live_stream(qapp, tmp_path: 
     rep = detect_clip_shakiness(clip_path, sample_start_s=0.0, sample_duration_s=1.2, use_hwaccel=False, cache_dir=tmp_path)
     assert rep.frames_analyzed >= 10
     assert rep.recommended_preset in ("gentle", "cycling_road", "hypersmooth", "boost")
+
+
+def test_gyroflow_cli_presets_command_progress_and_export_preview_cache(qapp, tmp_path: Path):
+    import json
+    from app.stabilizer import (
+        build_gyroflow_command,
+        build_gyroflow_preset_dict,
+        get_gyroflow_cache_path,
+        parse_gyroflow_progress_line,
+    )
+    from app.ui.workers import build_preview_stream_command
+
+    stab = StabilizationSettings()
+    stab.apply_preset("gyroflow_cycling")
+    assert stab.enabled is True
+    assert stab.engine == "gyroflow"
+    assert stab.gyroflow_horizon_lock == "banked"
+    assert stab.gyroflow_optical_fallback is True
+
+    # Preset JSON matches Gyroflow v1.7 schema
+    preset_dict = build_gyroflow_preset_dict(stab)
+    assert preset_dict["version"] == 4
+    s = preset_dict["stabilization"]
+    assert s["method"] == "Default"
+    assert s["smoothing_params"][0]["name"] == "smoothness"
+    assert s["smoothing_params"][0]["value"] == pytest.approx(0.55)
+    assert s["horizon_lock_amount"] == 100.0
+    assert s["automatic_lock"] is True
+    assert s["adaptive_zoom_method"] == 1
+
+    # Full horizon lock disables banked automatic_lock
+    stab.apply_preset("gyroflow_horizon")
+    s_full = build_gyroflow_preset_dict(stab)["stabilization"]
+    assert s_full["horizon_lock_amount"] == 100.0
+    assert s_full["automatic_lock"] is False
+
+    # Command line flags (HEVC, audio copy, --stdout-progress, --optical-correction, CPU fallback flag)
+    src = tmp_path / "GX010001.MP4"
+    src.write_bytes(b"0" * 1024)
+    out = tmp_path / "gf_out.mp4"
+
+    cmd_gpu = build_gyroflow_command(src, out, stab, source_bitrate_kbps=40000, use_gpu=True, gyroflow_bin="Gyroflow.exe")
+    assert cmd_gpu[0] == "Gyroflow.exe"
+    assert "-f" in cmd_gpu and "--stdout-progress" in cmd_gpu
+    assert "--optical-correction" in cmd_gpu and "50" in cmd_gpu
+    assert "--no-gpu-decoding" not in cmd_gpu
+    out_p = json.loads(cmd_gpu[cmd_gpu.index("-p") + 1])
+    assert out_p["codec"] == "H.265/HEVC"
+    assert out_p["audio_codec"] == "Copy"
+    assert out_p["use_gpu"] is True
+
+    cmd_cpu = build_gyroflow_command(src, out, stab, use_gpu=False, gyroflow_bin="Gyroflow.exe")
+    assert "--no-gpu-decoding" in cmd_cpu
+    assert json.loads(cmd_cpu[cmd_cpu.index("-p") + 1])["use_gpu"] is False
+
+    # Progress line parsing
+    sync_p = parse_gyroflow_progress_line("[00000001] Synchronization progress: 50.0%")
+    assert sync_p is not None and 0.05 <= sync_p[0] <= 0.10
+    ren_p = parse_gyroflow_progress_line("[00000001] Rendering progress: 900/1800 frames (50.0%) ETA 12.5s")
+    assert ren_p is not None and 0.50 <= ren_p[0] <= 0.65 and "12.5s" in ren_p[1]
+    done_p = parse_gyroflow_progress_line("[00000001] Rendering completed: out.mp4")
+    assert done_p is not None and done_p[0] == 1.0
+
+    # When a cached Gyroflow clip exists, export and preview substitute it & skip vidstab/deshake
+    cached_gf = get_gyroflow_cache_path(src, stab)
+    cached_gf.write_bytes(b"1" * 32_768)
+    try:
+        tl = Timeline()
+        tl.add_clip(MediaInfo(str(src), 1920, 1080, 30.0, 10.0, True, "hevc", "aac"))
+
+        exp_cmd, _, _, _ = build_ffmpeg_command(
+            tl,
+            ColorGradeSettings(),
+            ExportSettings(output_path=str(tmp_path / "final.mp4"), encoder_name="libx264"),
+            has_overlay=False,
+            ffmpeg_bin="ffmpeg",
+            stabilization=stab,
+            gyroflow_clip_map={0: cached_gf},
+        )
+        assert str(cached_gf) in exp_cmd
+        exp_fc = exp_cmd[exp_cmd.index("-filter_complex") + 1]
+        assert "vidstabtransform" not in exp_fc and "deshake" not in exp_fc
+
+        prev_cmd, _, _, _ = build_preview_stream_command(tl, 0.0, 640, 360, 24, stabilization=stab)
+        assert str(cached_gf) in prev_cmd
+        prev_fc = prev_cmd[prev_cmd.index("-filter_complex") + 1]
+        assert "deshake=" not in prev_fc
+    finally:
+        cached_gf.unlink(missing_ok=True)
+
+    # Project round-trip & UI switching to Gyroflow controls
+    proj = StudioProject()
+    proj.stabilization.apply_preset("gyroflow_cycling")
+    saved = proj.save(tmp_path / "v14.tstudio")
+    loaded = StudioProject.load(saved)
+    assert loaded.stabilization.engine == "gyroflow"
+    assert loaded.stabilization.gyroflow_horizon_lock == "banked"
+
+    win = MainWindow()
+    win.inspector._on_stab_preset_clicked("gyroflow_cycling")
+    assert win.project.stabilization.engine == "gyroflow"
+    assert not win.inspector._gyroflow_controls.isHidden()
+    assert win.inspector._vidstab_controls.isHidden()
+    assert "Gyroflow" in win.inspector._btn_stab_analyze.text()
+    win.close()

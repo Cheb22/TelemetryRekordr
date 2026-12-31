@@ -3,7 +3,7 @@
 A modern, fast, Antigravity-styled dark-mode desktop telemetry video editor built with Python 3.11+, PySide6 (Qt 6), `garmin-fit-sdk`, and FFmpeg.
 
 ## Features
-- **GoPro Hero Workflow & HEVC-Accelerated Video Stabilization**: Guided Workflow tab with GoPro-like 2-pass optical-flow stabilization (`vidstabdetect`/`vidstabtransform` — *Gentle*, *HyperSmooth Standard*, *HyperSmooth Boost*, or *Fast 1-Pass Deshake*), hardware HEVC decode (`-hwaccel auto`) during analysis by default, adaptive dynamic zoom, and cached analysis.
+- **GoPro Hero Workflow, Bundled Gyroflow CLI & Video Stabilization**: Guided Workflow tab featuring **bundled Gyroflow CLI** (reads GoPro GPMF gyroscope metadata + official lens profiles + banked-turn or full Horizon Lock + `--optical-correction` fallback) AND built-in FFmpeg 2-pass `vidstab` (*Cycling Road Smooth 30*, *Gentle*, *HyperSmooth Standard*, *Gravel / MTB Boost*, *Fast 1-Pass Deshake*) with **Auto-Detect Shake** and hardware HEVC acceleration.
 - **GoPro & Action-Cam Video Import**: Wraps `ffprobe` for metadata and automatically groups & stitches multi-chapter GoPro files (`GX01xxxx`/`GH01xxxx` and legacy `GOPRxxxx`/`GP01xxxx`) in chapter order.
 - **Garmin / Wahoo `.fit` Telemetry & Landmark Sync Map**: Linear 1 Hz interpolation, configurable rolling smoothing (`Instant`, `3s`, `10s`), auto-highlights, and an interactive zoomable GPS Corner/Landmark Sync Mini-Map with route slider and fine nudge buttons.
 - **Multi-Clip Timeline, Real-Time Preview & Full Screen**: Smooth real-time FFmpeg preview playback showing `xfade` transitions, clip speeds (`0.5x`–`8x`), PiP mirror flip, and toggleable Full-Screen Preview (`F11` / `Esc`).
@@ -19,7 +19,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Make sure `ffmpeg` and `ffprobe` are either on your system `PATH` or placed inside `bin/`.
+Make sure `ffmpeg` and `ffprobe` are either on your system `PATH` or placed inside `bin/` (and optional portable `Gyroflow.exe` inside `bin/gyroflow/`).
 
 ## Running Tests
 ```bash
@@ -28,13 +28,13 @@ pytest tests/
 ```
 
 ## Installing on Windows (Simplest — No Setup Needed)
-Every push to `main` automatically builds **`TelemetryStudioSetup.exe`** (with Python, PySide6, `garmin-fit-sdk`, LUTs, and `ffmpeg.exe`/`ffprobe.exe` already bundled) via GitHub Actions:
+Every push to `main` automatically builds **`TelemetryStudioSetup.exe`** (with Python, PySide6, `garmin-fit-sdk`, LUTs, `ffmpeg.exe`/`ffprobe.exe`, and portable **`Gyroflow.exe`** already bundled) via GitHub Actions:
 1. Open the **Actions** tab on GitHub and click the latest **Build Windows Installer** run.
 2. Download the **`TelemetryStudio-Windows-Installer`** artifact and unzip **`TelemetryStudioSetup.exe`**.
 3. Run `TelemetryStudioSetup.exe` — it installs without requiring admin rights and creates a **TelemetryStudio** desktop icon by default.
 
 ## Building Locally on Windows
-`packaging\build.ps1` automatically downloads Windows `ffmpeg.exe` and `ffprobe.exe` into `bin/` if they are not already present:
+`packaging\build.ps1` automatically downloads Windows `ffmpeg.exe`, `ffprobe.exe`, and portable `Gyroflow.exe` into `bin\` if they are not already present:
 ```powershell
 .\packaging\build.ps1                           # Portable dist\TelemetryStudio\TelemetryStudio.exe
 .\packaging\build.ps1 -BuildInstaller -CreateZip  # Also builds TelemetryStudioSetup.exe & Portable ZIP

@@ -26,6 +26,12 @@ for exe_name in ("ffmpeg.exe", "ffprobe.exe"):
     if exe_path.is_file():
         binaries.append((str(exe_path), "bin"))
 
+# Bundle portable Gyroflow CLI folder verbatim into _internal/bin/gyroflow/
+# (kept in datas so Gyroflow's own DLLs & lens profiles stay isolated from PySide6)
+gyroflow_dir = bin_dir / "gyroflow"
+if (gyroflow_dir / "Gyroflow.exe").is_file():
+    datas.append((str(gyroflow_dir), "bin/gyroflow"))
+
 datas += collect_data_files("garmin_fit_sdk")
 hiddenimports = collect_submodules("garmin_fit_sdk")
 

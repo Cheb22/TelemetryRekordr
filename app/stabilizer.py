@@ -1,8 +1,9 @@
-"""GoPro-like video stabilization using 2-pass FFmpeg vidstab (with 1-pass deshake fallback)."""
+"""Video stabilization supporting Gyroflow CLI (GoPro GPMF gyro + lens + horizon lock) and 2-pass FFmpeg vidstab."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -14,17 +15,26 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from app.color_grader import escape_ffmpeg_filter_path
 from app.logging_setup import log_ffmpeg_failure
-from app.paths import get_app_data_dir, get_ffmpeg_path
+from app.paths import (
+    get_app_data_dir,
+    get_ffmpeg_path,
+    get_gyroflow_cache_dir,
+    get_gyroflow_path,
+)
 
 logger = logging.getLogger(__name__)
 
 _TIME_RE = re.compile(r"(?:out_time|time)=\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _OUT_TIME_US_RE = re.compile(r"out_time_(?:us|ms)=\s*(-?\d+)")
+_GF_SYNC_RE = re.compile(r"Synchronization progress:\s*([0-9]+(?:\.[0-9]+)?)%")
+_GF_RENDER_RE = re.compile(
+    r"Rendering progress:\s*(\d+)/(\d+)\s+frames\s*\(([0-9]+(?:\.[0-9]+)?)%\)(?:\s+ETA\s+([0-9.]+s))?"
+)
 
 
 @dataclass(frozen=True)
 class StabilizationPreset:
-    """Named stabilization tuning profile inspired by GoPro HyperSmooth."""
+    """Named stabilization tuning profile (Gyroflow CLI or FFmpeg vidstab/deshake)."""
 
     id: str
     name: str
@@ -35,7 +45,12 @@ class StabilizationPreset:
     zoom: int  # 0..15 % static border zoom
     optzoom: int  # 0=fixed, 1=optimal static, 2=adaptive dynamic (HyperSmooth-like)
     sharpen: bool
-    engine: str  # "vidstab" or "deshake"
+    engine: str  # "gyroflow", "vidstab", or "deshake"
+    gyroflow_smoothness: float = 0.55
+    gyroflow_zoom_mode: str = "dynamic"  # "dynamic", "static", "none"
+    gyroflow_max_zoom: int = 130  # %
+    gyroflow_horizon_lock: str = "banked"  # "off", "banked", "full"
+    gyroflow_optical_fallback: bool = True
 
 
 STABILIZATION_PRESETS: Dict[str, StabilizationPreset] = {
@@ -51,10 +66,44 @@ STABILIZATION_PRESETS: Dict[str, StabilizationPreset] = {
         sharpen=False,
         engine="vidstab",
     ),
+    "gyroflow_cycling": StabilizationPreset(
+        id="gyroflow_cycling",
+        name="Gyroflow Cycling (Gyro)",
+        description="Bundled Gyroflow CLI using GoPro GPMF gyroscope + lens profile + natural banked-turn horizon lock",
+        shakiness=7,
+        accuracy=15,
+        smoothing=30,
+        zoom=5,
+        optzoom=2,
+        sharpen=False,
+        engine="gyroflow",
+        gyroflow_smoothness=0.55,
+        gyroflow_zoom_mode="dynamic",
+        gyroflow_max_zoom=130,
+        gyroflow_horizon_lock="banked",
+        gyroflow_optical_fallback=True,
+    ),
+    "gyroflow_horizon": StabilizationPreset(
+        id="gyroflow_horizon",
+        name="Gyroflow Horizon Lock",
+        description="Bundled Gyroflow CLI with full 100% locked horizon + GoPro lens undistortion & dynamic zoom",
+        shakiness=8,
+        accuracy=15,
+        smoothing=32,
+        zoom=6,
+        optzoom=2,
+        sharpen=False,
+        engine="gyroflow",
+        gyroflow_smoothness=0.65,
+        gyroflow_zoom_mode="dynamic",
+        gyroflow_max_zoom=135,
+        gyroflow_horizon_lock="full",
+        gyroflow_optical_fallback=True,
+    ),
     "cycling_road": StabilizationPreset(
         id="cycling_road",
         name="Cycling Road (Smooth 30)",
-        description="Recommended for road cycling: vidstabdetect shakiness=7, Gaussian smoothing=30, adaptive zoom=5%",
+        description="FFmpeg 2-pass vidstab for road cycling: shakiness=7, Gaussian smoothing=30, adaptive zoom=5%",
         shakiness=7,
         accuracy=15,
         smoothing=30,
@@ -78,7 +127,7 @@ STABILIZATION_PRESETS: Dict[str, StabilizationPreset] = {
     "hypersmooth": StabilizationPreset(
         id="hypersmooth",
         name="HyperSmooth Standard",
-        description="GoPro-like adaptive 2-pass stabilization with dynamic zoom & crispness",
+        description="FFmpeg adaptive 2-pass stabilization with dynamic zoom & crispness",
         shakiness=8,
         accuracy=12,
         smoothing=24,
@@ -116,7 +165,7 @@ STABILIZATION_PRESETS: Dict[str, StabilizationPreset] = {
 
 @dataclass
 class StabilizationSettings:
-    """Active video stabilization configuration."""
+    """Active video stabilization configuration (Gyroflow CLI or FFmpeg vidstab/deshake)."""
 
     enabled: bool = False
     preset: str = "off"
@@ -126,8 +175,16 @@ class StabilizationSettings:
     zoom: int = 4
     optzoom: int = 2
     sharpen: bool = True
-    engine: str = "vidstab"  # "vidstab" (2-pass) or "deshake" (1-pass)
-    use_hevc_hwaccel: bool = True  # Use -hwaccel auto for fast HEVC/4K Pass 1 analysis
+    engine: str = "vidstab"  # "gyroflow", "vidstab" (2-pass), or "deshake" (1-pass)
+    use_hevc_hwaccel: bool = True  # Use -hwaccel auto for fast HEVC/4K analysis & GPU decode
+    # Gyroflow CLI options
+    gyroflow_smoothness: float = 0.55  # 0.05..1.0
+    gyroflow_zoom_mode: str = "dynamic"  # "dynamic", "static", "none"
+    gyroflow_max_zoom: int = 130  # 105..180 %
+    gyroflow_horizon_lock: str = "banked"  # "off", "banked", "full"
+    gyroflow_optical_fallback: bool = True  # --optical-correction 50 (works even without gyro!)
+    gyroflow_preset_path: Optional[str] = None
+    gyroflow_custom_bin: Optional[str] = None
 
     def apply_preset(self, preset_id: str) -> None:
         p = STABILIZATION_PRESETS.get(preset_id)
@@ -142,6 +199,11 @@ class StabilizationSettings:
         self.optzoom = p.optzoom
         self.sharpen = p.sharpen
         self.engine = p.engine
+        self.gyroflow_smoothness = p.gyroflow_smoothness
+        self.gyroflow_zoom_mode = p.gyroflow_zoom_mode
+        self.gyroflow_max_zoom = p.gyroflow_max_zoom
+        self.gyroflow_horizon_lock = p.gyroflow_horizon_lock
+        self.gyroflow_optical_fallback = p.gyroflow_optical_fallback
 
     def to_dict(self) -> dict:
         return {
@@ -155,10 +217,23 @@ class StabilizationSettings:
             "sharpen": self.sharpen,
             "engine": self.engine,
             "use_hevc_hwaccel": self.use_hevc_hwaccel,
+            "gyroflow_smoothness": round(float(self.gyroflow_smoothness), 3),
+            "gyroflow_zoom_mode": self.gyroflow_zoom_mode,
+            "gyroflow_max_zoom": int(self.gyroflow_max_zoom),
+            "gyroflow_horizon_lock": self.gyroflow_horizon_lock,
+            "gyroflow_optical_fallback": bool(self.gyroflow_optical_fallback),
+            "gyroflow_preset_path": self.gyroflow_preset_path,
+            "gyroflow_custom_bin": self.gyroflow_custom_bin,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "StabilizationSettings":
+        zoom_mode = str(data.get("gyroflow_zoom_mode", "dynamic"))
+        if zoom_mode not in ("dynamic", "static", "none"):
+            zoom_mode = "dynamic"
+        hlock = str(data.get("gyroflow_horizon_lock", "banked"))
+        if hlock not in ("off", "banked", "full"):
+            hlock = "banked"
         return cls(
             enabled=bool(data.get("enabled", False)),
             preset=str(data.get("preset", "off")),
@@ -170,6 +245,13 @@ class StabilizationSettings:
             sharpen=bool(data.get("sharpen", True)),
             engine=str(data.get("engine", "vidstab")),
             use_hevc_hwaccel=bool(data.get("use_hevc_hwaccel", True)),
+            gyroflow_smoothness=max(0.05, min(1.0, float(data.get("gyroflow_smoothness", 0.55)))),
+            gyroflow_zoom_mode=zoom_mode,
+            gyroflow_max_zoom=max(105, min(180, int(data.get("gyroflow_max_zoom", 130)))),
+            gyroflow_horizon_lock=hlock,
+            gyroflow_optical_fallback=bool(data.get("gyroflow_optical_fallback", True)),
+            gyroflow_preset_path=data.get("gyroflow_preset_path") or None,
+            gyroflow_custom_bin=data.get("gyroflow_custom_bin") or None,
         )
 
 
@@ -619,3 +701,293 @@ def analyze_clip_stabilization(
     log_ffmpeg_failure(last_cmd, last_rc, last_err, context="vidstabdetect pass 1 failed")
     tmp_trf.unlink(missing_ok=True)
     raise RuntimeError(f"Stabilization motion analysis failed (exit {last_rc}): {last_err[-300:]}")
+
+
+# ======================================================================
+# Gyroflow CLI Stabilization Engine (GoPro GPMF Gyro + Lens + Horizon Lock)
+# ======================================================================
+
+
+def get_gyroflow_cache_path(
+    source_path: str | Path,
+    settings: StabilizationSettings,
+    cache_dir: Optional[Path] = None,
+) -> Path:
+    """Return deterministic cache path for a Gyroflow-stabilized `.mp4` clip."""
+    p = Path(source_path)
+    try:
+        st = p.stat()
+        file_sig = f"{p.resolve()}|{st.st_mtime_ns}|{st.st_size}"
+    except OSError:
+        file_sig = str(source_path)
+
+    preset_sig = ""
+    if settings.gyroflow_preset_path:
+        pp = Path(settings.gyroflow_preset_path)
+        try:
+            pst = pp.stat()
+            preset_sig = f"|preset={pp.resolve()}:{pst.st_mtime_ns}"
+        except OSError:
+            preset_sig = f"|preset={settings.gyroflow_preset_path}"
+
+    key = (
+        f"{file_sig}|sm={settings.gyroflow_smoothness:.3f}"
+        f"|zm={settings.gyroflow_zoom_mode}|mz={settings.gyroflow_max_zoom}"
+        f"|hl={settings.gyroflow_horizon_lock}|opt={int(settings.gyroflow_optical_fallback)}"
+        f"{preset_sig}"
+    )
+    digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+    target_dir = cache_dir or get_gyroflow_cache_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return target_dir / f"gf_{digest}.mp4"
+
+
+def build_gyroflow_preset_dict(settings: StabilizationSettings) -> dict:
+    """Build a Gyroflow v1.7 JSON preset dict matching TelemetryStudio stabilization settings."""
+    zoom_mode_map = {"none": 0, "dynamic": 1, "static": 2}
+    zm_code = zoom_mode_map.get(settings.gyroflow_zoom_mode, 1)
+    zoom_win = 4.0 if zm_code == 1 else (0.0 if zm_code == 2 else 0.0)
+
+    if settings.gyroflow_horizon_lock == "full":
+        h_amount = 100.0
+        auto_lock = False
+    elif settings.gyroflow_horizon_lock == "banked":
+        h_amount = 100.0
+        auto_lock = True
+    else:
+        h_amount = 0.0
+        auto_lock = False
+
+    return {
+        "version": 4,
+        "stabilization": {
+            "fov": 1.0,
+            "method": "Default",
+            "smoothing_params": [
+                {
+                    "name": "smoothness",
+                    "value": round(max(0.05, min(1.0, float(settings.gyroflow_smoothness))), 3),
+                }
+            ],
+            "adaptive_zoom_window": zoom_win,
+            "adaptive_zoom_method": zm_code,
+            "max_zoom": float(max(105, min(180, int(settings.gyroflow_max_zoom)))),
+            "horizon_lock_amount": h_amount,
+            "automatic_lock": auto_lock,
+        },
+    }
+
+
+def build_gyroflow_command(
+    source_path: str | Path,
+    output_path: str | Path,
+    settings: StabilizationSettings,
+    source_bitrate_kbps: int = 0,
+    use_gpu: bool = True,
+    gyroflow_bin: Optional[str] = None,
+    preset_file: Optional[Path] = None,
+) -> List[str]:
+    """Build a Gyroflow v1.7+ CLI command line using HEVC output and audio copy."""
+    exe = gyroflow_bin or get_gyroflow_path(settings.gyroflow_custom_bin)
+    out_p = Path(output_path).resolve()
+
+    # Keep high mezzanine quality matching source so TelemetryStudio's final overlay export stays crisp
+    if source_bitrate_kbps > 0:
+        target_mbps = max(16.0, min(85.0, round((source_bitrate_kbps / 1000.0) * 1.15, 1)))
+    else:
+        target_mbps = 35.0
+
+    out_params = {
+        "codec": "H.265/HEVC",
+        "output_path": str(out_p),
+        "bitrate": target_mbps,
+        "use_gpu": bool(use_gpu),
+        "audio": True,
+        "audio_codec": "Copy",
+    }
+
+    cmd: List[str] = [
+        exe,
+        str(Path(source_path).resolve()),
+        "-f",
+        "--stdout-progress",
+        "-p",
+        json.dumps(out_params),
+    ]
+
+    if settings.gyroflow_preset_path and Path(settings.gyroflow_preset_path).is_file():
+        cmd.extend(["--preset", str(Path(settings.gyroflow_preset_path).resolve())])
+    elif preset_file is not None:
+        cmd.extend(["--preset", str(preset_file.resolve())])
+    else:
+        cmd.extend(["--preset", json.dumps(build_gyroflow_preset_dict(settings))])
+
+    if settings.gyroflow_optical_fallback:
+        cmd.extend(["--optical-correction", "50"])
+
+    if not use_gpu:
+        cmd.append("--no-gpu-decoding")
+
+    return cmd
+
+
+def parse_gyroflow_progress_line(line: str) -> Optional[Tuple[float, str]]:
+    """Parse a Gyroflow `--stdout-progress` line into (fraction_0_to_1, status_label)."""
+    m_render = _GF_RENDER_RE.search(line)
+    if m_render:
+        cur_f = int(m_render.group(1))
+        tot_f = max(1, int(m_render.group(2)))
+        pct = float(m_render.group(3))
+        eta = m_render.group(4) or ""
+        frac = 0.15 + 0.84 * max(0.0, min(1.0, pct / 100.0))
+        eta_txt = f" · ETA {eta}" if eta else ""
+        return (frac, f"Gyroflow rendering {cur_f}/{tot_f} ({pct:.0f}%){eta_txt}")
+
+    m_sync = _GF_SYNC_RE.search(line)
+    if m_sync:
+        pct = float(m_sync.group(1))
+        frac = 0.15 * max(0.0, min(1.0, pct / 100.0))
+        return (frac, f"Gyroflow syncing gyro {pct:.0f}%…")
+
+    if "Rendering completed" in line:
+        return (1.0, "Gyroflow stabilization complete")
+
+    return None
+
+
+def _run_gyroflow_once(
+    cmd: List[str],
+    cwd: Optional[str],
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Tuple[int, str]:
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+        **_no_window_kwargs(),
+    )
+
+    log_lines: List[str] = []
+    buf = b""
+    last_emit = 0.0
+
+    try:
+        assert proc.stdout is not None
+        while True:
+            if cancel_check is not None and cancel_check():
+                proc.terminate()
+                break
+            chunk = proc.stdout.read(2048)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                ir = buf.find(b"\r")
+                in_ = buf.find(b"\n")
+                if ir == -1 and in_ == -1:
+                    break
+                cut = in_ if ir == -1 else (ir if in_ == -1 else min(ir, in_))
+                line = buf[:cut].decode("utf-8", errors="replace").strip()
+                buf = buf[cut + 1 :]
+                if not line:
+                    continue
+                parsed = parse_gyroflow_progress_line(line)
+                if parsed is not None:
+                    frac, label = parsed
+                    now = time.monotonic()
+                    if progress_cb is not None and (now - last_emit >= 0.15 or frac >= 0.99):
+                        last_emit = now
+                        progress_cb(frac, label)
+                else:
+                    log_lines.append(line)
+                    if len(log_lines) > 140:
+                        del log_lines[:40]
+    finally:
+        rc = proc.wait()
+
+    return rc, "\n".join(log_lines)
+
+
+def stabilize_clip_gyroflow(
+    source_path: str | Path,
+    settings: StabilizationSettings,
+    source_bitrate_kbps: int = 0,
+    cache_dir: Optional[Path] = None,
+    gyroflow_bin: Optional[str] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Path:
+    """Stabilize a clip with Gyroflow CLI into the cache folder (reusing cached output when valid).
+
+    Tries GPU acceleration first and transparently retries on CPU if GPU init/encoding fails.
+    """
+    out_path = get_gyroflow_cache_path(source_path, settings, cache_dir=cache_dir)
+    if out_path.is_file() and out_path.stat().st_size > 16_384:
+        if progress_cb is not None:
+            progress_cb(1.0, "Using cached Gyroflow clip")
+        return out_path
+
+    tmp_out = out_path.with_name(f"{out_path.stem}.tmp.mp4")
+    preset_tmp = out_path.with_suffix(".gyroflow")
+    preset_tmp.write_text(json.dumps(build_gyroflow_preset_dict(settings), indent=2), encoding="utf-8")
+
+    exe = gyroflow_bin or get_gyroflow_path(settings.gyroflow_custom_bin)
+    exe_path = Path(exe)
+    run_cwd = str(exe_path.parent) if exe_path.is_file() else None
+
+    attempts = [True, False] if settings.use_hevc_hwaccel else [False]
+    last_cmd: List[str] = []
+    last_rc = 1
+    last_out = ""
+
+    try:
+        for use_gpu in attempts:
+            tmp_out.unlink(missing_ok=True)
+            cmd = build_gyroflow_command(
+                source_path=source_path,
+                output_path=tmp_out,
+                settings=settings,
+                source_bitrate_kbps=source_bitrate_kbps,
+                use_gpu=use_gpu,
+                gyroflow_bin=exe,
+                preset_file=None if settings.gyroflow_preset_path else preset_tmp,
+            )
+            last_cmd = cmd
+            mode_tag = "GPU" if use_gpu else "CPU"
+            logger.info("Running Gyroflow CLI (%s) for %s: %s", mode_tag, Path(source_path).name, " ".join(cmd))
+            if progress_cb is not None:
+                progress_cb(0.02, f"Starting Gyroflow ({mode_tag}) on {Path(source_path).name}…")
+
+            rc, out_text = _run_gyroflow_once(
+                cmd=cmd,
+                cwd=run_cwd,
+                progress_cb=progress_cb,
+                cancel_check=cancel_check,
+            )
+            last_rc, last_out = rc, out_text
+
+            if cancel_check is not None and cancel_check():
+                tmp_out.unlink(missing_ok=True)
+                raise RuntimeError("Gyroflow stabilization cancelled.")
+
+            if rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 16_384:
+                tmp_out.replace(out_path)
+                if progress_cb is not None:
+                    progress_cb(1.0, f"Gyroflow ready ({Path(source_path).name})")
+                return out_path
+
+            if use_gpu:
+                logger.warning(
+                    "Gyroflow CLI GPU render failed (exit %d); retrying with CPU mode.",
+                    rc,
+                )
+    finally:
+        preset_tmp.unlink(missing_ok=True)
+
+    log_ffmpeg_failure(last_cmd, last_rc, last_out, context="Gyroflow CLI stabilization failed")
+    tmp_out.unlink(missing_ok=True)
+    raise RuntimeError(f"Gyroflow stabilization failed (exit {last_rc}): {last_out[-300:]}")

@@ -18,14 +18,16 @@ from app.color_grader import ColorGradeSettings, apply_preview_grade_qimage
 from app.exporter import ExportProgress, ExportResult, ExportSettings, VideoExporter
 from app.fit_parser import TelemetrySeries
 from app.gauge_layout import GaugeLayout
-from app.paths import get_ffmpeg_path, get_thumbnail_cache_dir
+from app.paths import get_ffmpeg_path, get_thumbnail_cache_dir, has_gyroflow
 from app.stabilizer import (
     ShakeReport,
     StabilizationSettings,
     analyze_clip_stabilization,
     analyze_trf_shakiness,
     detect_clip_shakiness,
+    get_gyroflow_cache_path,
     probe_stabilization_support,
+    stabilize_clip_gyroflow,
 )
 from app.timeline import PipClip, Timeline, TransitionBlend
 from app.video_probe import EncoderProfile, probe_available_encoders
@@ -210,8 +212,17 @@ def build_preview_stream_command(
         out_dur = src_dur / clip.speed
         clip_rem_durs.append(out_dur)
 
+        # If Gyroflow already stabilized & cached this clip, stream directly from the Gyroflow output!
+        src_for_preview = clip.source_path
+        already_gyroflow = False
+        if stab is not None and stab.engine == "gyroflow":
+            gf_cached = get_gyroflow_cache_path(clip.source_path, stab)
+            if gf_cached.is_file() and gf_cached.stat().st_size > 16_384:
+                src_for_preview = str(gf_cached)
+                already_gyroflow = True
+
         # Fast keyframe seek before -i + read only the needed span
-        cmd.extend(["-ss", f"{src_start:.4f}", "-t", f"{src_dur:.4f}", "-i", clip.source_path])
+        cmd.extend(["-ss", f"{src_start:.4f}", "-t", f"{src_dur:.4f}", "-i", src_for_preview])
 
         # Downscale & cap preview fps FIRST (12-20x faster than filtering full 4K/60fps),
         # and normalize pixel format to yuv420p for 10-bit HEVC / yuvj420p compatibility.
@@ -223,10 +234,10 @@ def build_preview_stream_command(
             "setsar=1",
             "format=yuv420p",
         ]
-        if stab is not None:
+        if stab is not None and not already_gyroflow:
             # Lightweight real-time preview stabilization on the already-downscaled preview stream.
             # FFmpeg's deshake filter strictly requires rx/ry to be multiples of 16 (16, 32, 48, 64).
-            # Full-resolution 2-pass vidstabtransform is applied during export.
+            # Full-resolution Gyroflow CLI or 2-pass vidstabtransform is applied during pre-render / export.
             rx = 32 if stab.shakiness >= 8 else 16
             v_chain.append(f"deshake=rx={rx}:ry={rx}:edge=mirror")
             if stab.zoom > 0:
@@ -713,17 +724,61 @@ class StabilizeAnalyzeThread(QThread):
         self._cancel.set()
 
     def run(self) -> None:
+        segs = self._timeline.segments()
+        if not segs:
+            self.analysis_finished.emit(False, "Import at least one video clip first.")
+            return
+
+        if self._settings.engine == "gyroflow":
+            if not has_gyroflow(self._settings.gyroflow_custom_bin):
+                self.analysis_finished.emit(
+                    False,
+                    "Gyroflow.exe was not found. Use the bundled Windows installer or browse to Gyroflow.exe.",
+                )
+                return
+
+            unique_clips = []
+            seen_paths: set[str] = set()
+            for seg in segs:
+                if seg.clip.source_path not in seen_paths:
+                    seen_paths.add(seg.clip.source_path)
+                    unique_clips.append(seg.clip)
+
+            n = len(unique_clips)
+            for idx, clip in enumerate(unique_clips):
+                if self._cancel.is_set():
+                    self.analysis_finished.emit(False, "Gyroflow stabilization cancelled.")
+                    return
+
+                def _gf_cb(frac: float, label: str, i: int = idx) -> None:
+                    overall = (i + frac) / float(n)
+                    self.progress_changed.emit(overall, f"Clip {i + 1}/{n}: {label}")
+
+                try:
+                    stabilize_clip_gyroflow(
+                        source_path=clip.source_path,
+                        settings=self._settings,
+                        source_bitrate_kbps=clip.media_info.effective_bitrate_kbps,
+                        progress_cb=_gf_cb,
+                        cancel_check=self._cancel.is_set,
+                    )
+                except Exception as exc:
+                    self.analysis_finished.emit(False, str(exc))
+                    return
+
+            self.progress_changed.emit(1.0, f"Gyroflow stabilized & cached {n} clip(s)!")
+            self.analysis_finished.emit(
+                True,
+                f"Gyroflow ready for {n} clip(s) — Edit Preview & Export now use the stabilized footage.",
+            )
+            return
+
         has_vidstab, _ = probe_stabilization_support(self._ffmpeg_bin)
         if not has_vidstab:
             self.analysis_finished.emit(
                 False,
                 "FFmpeg build does not include vidstab; 1-pass Deshake will be used automatically.",
             )
-            return
-
-        segs = self._timeline.segments()
-        if not segs:
-            self.analysis_finished.emit(False, "Import at least one video clip first.")
             return
 
         n = len(segs)

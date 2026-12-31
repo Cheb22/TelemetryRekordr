@@ -175,6 +175,76 @@ def get_ffprobe_path() -> str:
     return "ffprobe.exe" if os.name == "nt" else "ffprobe"
 
 
+def get_gyroflow_cache_dir(app_data_dir: Optional[Path] = None) -> Path:
+    path = get_app_data_dir(app_data_dir) / "cache" / "gyroflow"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def resolve_gyroflow_binary(custom_path: Optional[str | Path] = None) -> Optional[Path]:
+    """Locate bundled or installed Gyroflow executable (`bin/gyroflow/Gyroflow.exe` first)."""
+    if custom_path:
+        cp = Path(custom_path)
+        if cp.is_file():
+            return cp
+
+    exe_names = (
+        ["Gyroflow.exe", "gyroflow.exe", "gyroflow"]
+        if os.name == "nt"
+        else ["gyroflow", "Gyroflow", "Gyroflow.exe"]
+    )
+
+    search_dirs = [
+        get_executable_dir() / "bin" / "gyroflow",
+        get_bundle_root() / "bin" / "gyroflow",
+        Path(__file__).resolve().parent.parent / "bin" / "gyroflow",
+        get_executable_dir() / "bin",
+        get_bundle_root() / "bin",
+        Path(__file__).resolve().parent.parent / "bin",
+    ]
+    if os.name == "nt":
+        pf = os.environ.get("ProgramFiles")
+        if pf:
+            search_dirs.append(Path(pf) / "Gyroflow")
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            search_dirs.append(Path(local_app) / "Programs" / "Gyroflow")
+
+    seen: set[Path] = set()
+    for directory in search_dirs:
+        try:
+            resolved_dir = directory.resolve()
+        except OSError:
+            continue
+        if resolved_dir in seen:
+            continue
+        seen.add(resolved_dir)
+        for exe in exe_names:
+            candidate = resolved_dir / exe
+            if candidate.is_file():
+                return candidate
+
+    for exe in exe_names:
+        found = shutil.which(exe)
+        if found:
+            return Path(found)
+
+    return None
+
+
+def get_gyroflow_path(custom_path: Optional[str | Path] = None) -> str:
+    """Return path to Gyroflow CLI binary (or default executable name if unresolved)."""
+    resolved = resolve_gyroflow_binary(custom_path)
+    if resolved is not None:
+        return str(resolved)
+    return "Gyroflow.exe" if os.name == "nt" else "gyroflow"
+
+
+def has_gyroflow(custom_path: Optional[str | Path] = None) -> bool:
+    """Return True if a usable Gyroflow executable can be located."""
+    return resolve_gyroflow_binary(custom_path) is not None
+
+
 def has_ffmpeg() -> bool:
     """Return True if a usable ffmpeg binary can be located."""
     return _resolve_binary("ffmpeg") is not None

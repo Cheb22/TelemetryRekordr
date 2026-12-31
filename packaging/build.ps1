@@ -14,6 +14,7 @@
 param(
     [switch]$SkipVenv,
     [switch]$SkipFFmpegDownload,
+    [switch]$SkipGyroflowDownload,
     [switch]$BuildInstaller,
     [switch]$CreateZip
 )
@@ -79,6 +80,53 @@ if ((-not (Test-Path $FfmpegExe) -or -not (Test-Path $FfprobeExe)) -and -not $Sk
     Write-Warning "Continuing without bundled FFmpeg (runtime will fall back to system PATH)."
 }
 
+# Ensure portable Gyroflow CLI is present in bin/gyroflow/
+$GyroflowDir = Join-Path $BinDir "gyroflow"
+$GyroflowExe = Join-Path $GyroflowDir "Gyroflow.exe"
+
+if (-not (Test-Path $GyroflowExe) -and -not $SkipGyroflowDownload) {
+    Write-Host "Downloading portable Windows Gyroflow CLI into bin\gyroflow\..." -ForegroundColor Cyan
+    $GfZip = Join-Path $env:TEMP "telemetry_studio_gyroflow.zip"
+    $GfExtract = Join-Path $env:TEMP "telemetry_studio_gyroflow_extract"
+    if (Test-Path $GfExtract) { Remove-Item -Recurse -Force $GfExtract }
+    if (Test-Path $GyroflowDir) { Remove-Item -Recurse -Force $GyroflowDir }
+
+    $GfUrls = @(
+        "https://github.com/gyroflow/gyroflow/releases/download/v1.7.1/Gyroflow-windows64.zip",
+        "https://github.com/gyroflow/gyroflow/releases/latest/download/Gyroflow-windows64.zip"
+    )
+    $GfDownloaded = $false
+    foreach ($Url in $GfUrls) {
+        try {
+            Write-Host "  Fetching $Url ..."
+            Invoke-WebRequest -Uri $Url -OutFile $GfZip -UseBasicParsing
+            $GfDownloaded = $true
+            break
+        } catch {
+            Write-Warning "Failed to download Gyroflow from ${Url}: $_"
+        }
+    }
+
+    if ($GfDownloaded) {
+        Expand-Archive -Path $GfZip -DestinationPath $GfExtract -Force
+        $FoundGf = Get-ChildItem -Path $GfExtract -Filter "Gyroflow.exe" -Recurse | Select-Object -First 1
+        if (-not $FoundGf) {
+            throw "Downloaded Gyroflow archive did not contain Gyroflow.exe."
+        }
+        New-Item -ItemType Directory -Path $GyroflowDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $FoundGf.DirectoryName "*") -Destination $GyroflowDir -Recurse -Force
+        Remove-Item -Force $GfZip -ErrorAction SilentlyContinue
+        Remove-Item -Recurse -Force $GfExtract -ErrorAction SilentlyContinue
+        Write-Host "Extracted portable Gyroflow CLI into bin\gyroflow\" -ForegroundColor Green
+    } else {
+        Write-Warning "Could not download Gyroflow automatically; build will continue with FFmpeg vidstab."
+    }
+} elseif (Test-Path $GyroflowExe) {
+    Write-Host "Using existing Gyroflow CLI in bin\gyroflow\" -ForegroundColor Green
+} else {
+    Write-Warning "Skipping bundled Gyroflow CLI (-SkipGyroflowDownload)."
+}
+
 $PythonExe = "python"
 if (-not $SkipVenv) {
     $VenvDir = Join-Path $RepoRoot ".venv-build"
@@ -98,6 +146,15 @@ Write-Host "Running PyInstaller (--onedir --windowed)..." -ForegroundColor Cyan
 $DistDir = Join-Path $RepoRoot "dist\TelemetryStudio"
 if (-not (Test-Path (Join-Path $DistDir "TelemetryStudio.exe"))) {
     throw "Build failed: TelemetryStudio.exe not found in $DistDir"
+}
+
+if (Test-Path $GyroflowExe) {
+    $BundledGf = Join-Path $DistDir "_internal\bin\gyroflow\Gyroflow.exe"
+    if (Test-Path $BundledGf) {
+        Write-Host "Verified bundled Gyroflow CLI: $BundledGf" -ForegroundColor Green
+    } else {
+        Write-Warning "Expected bundled Gyroflow CLI at $BundledGf"
+    }
 }
 
 Write-Host "Build succeeded: $DistDir\TelemetryStudio.exe" -ForegroundColor Green

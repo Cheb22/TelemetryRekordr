@@ -24,13 +24,15 @@ from app.gauge_layout import OVERLAY_THEMES, GaugeLayout
 from app.paths import (
     get_ffmpeg_path,
     get_ffprobe_path,
+    get_gyroflow_path,
     get_logs_dir,
     get_projects_dir,
     get_user_presets_dir,
     has_ffmpeg,
+    has_gyroflow,
 )
 from app.project import StudioProject
-from app.stabilizer import STABILIZATION_PRESETS, ShakeReport
+from app.stabilizer import STABILIZATION_PRESETS, ShakeReport, get_gyroflow_cache_path
 from app.timeline import AudioTrack
 from app.ui.inspector_panel import InspectorPanel
 from app.ui.preview_canvas import PreviewCanvas
@@ -530,9 +532,16 @@ class MainWindow(QMainWindow):
         self._scrub_pending = False
         pw, ph = self.preview_canvas.preview_size
 
+        src_path = mapping.clip.source_path
+        stab = self.project.stabilization
+        if stab.enabled and stab.engine == "gyroflow":
+            gf_cached = get_gyroflow_cache_path(src_path, stab)
+            if gf_cached.is_file() and gf_cached.stat().st_size > 16_384:
+                src_path = str(gf_cached)
+
         worker = FrameDecodeWorker(
             request_id=req_id,
-            video_path=mapping.clip.source_path,
+            video_path=src_path,
             source_time_s=mapping.source_time_s,
             preview_w=pw,
             preview_h=ph,
@@ -675,8 +684,30 @@ class MainWindow(QMainWindow):
         stab = self.project.stabilization
         if not stab.enabled:
             self.inspector.set_stabilization_status(
-                "Stabilization Off — pick a preset or click Auto-Detect Shake"
+                "Stabilization Off — pick Gyroflow or a cycling preset above"
             )
+        elif stab.engine == "gyroflow":
+            preset_name = STABILIZATION_PRESETS.get(stab.preset).name if stab.preset in STABILIZATION_PRESETS else "Gyroflow"
+            if has_gyroflow(stab.gyroflow_custom_bin):
+                cached_n = sum(
+                    1
+                    for c in self.project.timeline.clips
+                    if get_gyroflow_cache_path(c.source_path, stab).is_file()
+                )
+                total_n = len(self.project.timeline.clips)
+                if total_n > 0 and cached_n == total_n:
+                    self.inspector.set_stabilization_status(
+                        f"{preset_name} — all {total_n} clip(s) stabilized & cached! Preview & Export use Gyroflow output."
+                    )
+                else:
+                    self.inspector.set_stabilization_status(
+                        f"{preset_name} (smooth={stab.gyroflow_smoothness:.2f}, horizon={stab.gyroflow_horizon_lock}) — "
+                        "click 'Stabilize Clips (Gyroflow)' for WYSIWYG preview or auto-run during Export."
+                    )
+            else:
+                self.inspector.set_stabilization_status(
+                    "Gyroflow.exe not found — browse to Gyroflow.exe or export will fall back to 2-pass vidstab."
+                )
         elif stab.engine == "deshake":
             self.inspector.set_stabilization_status(
                 f"Fast 1-Pass Deshake (shakiness={stab.shakiness}, zoom={stab.zoom}%) — applies live in preview & export"
@@ -692,6 +723,8 @@ class MainWindow(QMainWindow):
         # If video is currently playing, restart the stream seamlessly with the new stabilization setting
         if self._preview_stream is not None:
             self._on_play_toggled(True)
+        else:
+            self._request_preview_refresh()
 
     def _on_stabilize_detect_shake(self) -> None:
         if not self.project.timeline.clips:
@@ -750,16 +783,31 @@ class MainWindow(QMainWindow):
         if not self.project.timeline.clips:
             QMessageBox.information(self, "Stabilization", "Import at least one video clip first.")
             return
-        if not has_ffmpeg():
+        stab = self.project.stabilization
+        if stab.engine == "gyroflow":
+            if not has_gyroflow(stab.gyroflow_custom_bin):
+                QMessageBox.warning(
+                    self,
+                    "Gyroflow Not Found",
+                    "Gyroflow.exe was not found. Use the Windows installer (which bundles Gyroflow) "
+                    "or click 'Gyroflow…' in the Workflow tab to select Gyroflow.exe.",
+                )
+                return
+        elif not has_ffmpeg():
             QMessageBox.critical(self, "FFmpeg Missing", "FFmpeg executable was not found.")
             return
         if self._stabilize_thread is not None and self._stabilize_thread.isRunning():
             return
 
-        self.inspector.set_stabilization_status("Starting Pass 1 motion analysis…", progress=0.0, running=True)
+        start_msg = (
+            "Starting Gyroflow CLI stabilization…"
+            if stab.engine == "gyroflow"
+            else "Starting Pass 1 motion analysis…"
+        )
+        self.inspector.set_stabilization_status(start_msg, progress=0.0, running=True)
         self._stabilize_thread = StabilizeAnalyzeThread(
             timeline=self.project.timeline,
-            stabilization=self.project.stabilization,
+            stabilization=stab,
             parent=self,
         )
         self._stabilize_thread.progress_changed.connect(
@@ -771,11 +819,16 @@ class MainWindow(QMainWindow):
     def _on_stabilize_cancel(self) -> None:
         if self._stabilize_thread is not None and self._stabilize_thread.isRunning():
             self._stabilize_thread.cancel()
-            self.inspector.set_stabilization_status("Cancelling analysis…", running=True)
+            self.inspector.set_stabilization_status("Cancelling stabilization…", running=True)
 
     def _on_stabilize_finished(self, success: bool, message: str) -> None:
         self.inspector.set_stabilization_status(message, progress=1.0 if success else None, running=False)
-        self.statusBar().showMessage(message, 5000)
+        self.statusBar().showMessage(message, 6000)
+        if success:
+            if self._preview_stream is not None:
+                self._on_play_toggled(True)
+            else:
+                self._request_preview_refresh()
 
     def _on_style_preset_applied(self, theme_id: str) -> None:
         self.project.sync_shared_layout_settings()
@@ -1149,12 +1202,18 @@ class MainWindow(QMainWindow):
         enc_lines = "\n".join(
             f"  • {e.label} ({e.name})" for e in self._detected_encoders
         ) or "  • (Probing…)"
+        gf_status = (
+            get_gyroflow_path(self.project.stabilization.gyroflow_custom_bin)
+            if has_gyroflow(self.project.stabilization.gyroflow_custom_bin)
+            else "Not found (optional)"
+        )
         QMessageBox.information(
             self,
             "Diagnostics",
             f"TelemetryStudio v{APP_VERSION}\n\n"
             f"FFmpeg: {get_ffmpeg_path()}\n"
             f"FFprobe: {get_ffprobe_path()}\n"
+            f"Gyroflow: {gf_status}\n"
             f"Logs: {get_logs_dir()}\n\n"
             f"Detected Encoders:\n{enc_lines}",
         )
