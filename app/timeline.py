@@ -208,17 +208,71 @@ class TimelineHighlight:
     marker: HighlightMarker
 
 
+@dataclass
+class AudioTrack:
+    """Imported MP3 / background music track mixed with GoPro camera audio."""
+
+    source_path: str
+    duration: float = 0.0
+    enabled: bool = True
+    start_offset_s: float = 0.0  # Timeline time where music begins
+    trim_in_s: float = 0.0  # Start point inside audio file
+    volume: float = 0.45  # 0.0 .. 1.5
+    loop: bool = True
+    fade_in_s: float = 1.5
+    fade_out_s: float = 2.5
+
+    def __post_init__(self) -> None:
+        self.duration = max(0.0, float(self.duration))
+        self.start_offset_s = max(0.0, float(self.start_offset_s))
+        self.trim_in_s = max(0.0, float(self.trim_in_s))
+        self.volume = max(0.0, min(1.5, float(self.volume)))
+        self.fade_in_s = max(0.0, min(30.0, float(self.fade_in_s)))
+        self.fade_out_s = max(0.0, min(30.0, float(self.fade_out_s)))
+
+    def to_dict(self) -> dict:
+        return {
+            "source_path": self.source_path,
+            "duration": self.duration,
+            "enabled": self.enabled,
+            "start_offset_s": self.start_offset_s,
+            "trim_in_s": self.trim_in_s,
+            "volume": self.volume,
+            "loop": self.loop,
+            "fade_in_s": self.fade_in_s,
+            "fade_out_s": self.fade_out_s,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "AudioTrack":
+        return cls(
+            source_path=str(data["source_path"]),
+            duration=float(data.get("duration", 0.0)),
+            enabled=bool(data.get("enabled", True)),
+            start_offset_s=float(data.get("start_offset_s", 0.0)),
+            trim_in_s=float(data.get("trim_in_s", 0.0)),
+            volume=float(data.get("volume", 0.45)),
+            loop=bool(data.get("loop", True)),
+            fade_in_s=float(data.get("fade_in_s", 1.5)),
+            fade_out_s=float(data.get("fade_out_s", 2.5)),
+        )
+
+
 class Timeline:
-    """Multi-clip timeline supporting trims, splits, transitions, speed changes, and PiP."""
+    """Multi-clip timeline supporting trims, splits, transitions, speed changes, PiP, and music mix."""
 
     def __init__(
         self,
         clips: Optional[List[TimelineClip]] = None,
         pip_clip: Optional[PipClip] = None,
+        audio_track: Optional[AudioTrack] = None,
+        gopro_audio_volume: float = 1.0,
         telemetry_offset_s: float = 0.0,
     ) -> None:
         self.clips: List[TimelineClip] = list(clips or [])
         self.pip_clip: Optional[PipClip] = pip_clip
+        self.audio_track: Optional[AudioTrack] = audio_track
+        self.gopro_audio_volume: float = max(0.0, min(1.5, float(gopro_audio_volume)))
         self.telemetry_offset_s: float = float(telemetry_offset_s)
 
     def add_clip(
@@ -506,6 +560,8 @@ class Timeline:
         return {
             "clips": [c.to_dict() for c in self.clips],
             "pip_clip": self.pip_clip.to_dict() if self.pip_clip else None,
+            "audio_track": self.audio_track.to_dict() if self.audio_track else None,
+            "gopro_audio_volume": self.gopro_audio_volume,
             "telemetry_offset_s": self.telemetry_offset_s,
         }
 
@@ -514,8 +570,12 @@ class Timeline:
         clips = [TimelineClip.from_dict(c) for c in data.get("clips") or []]
         pip_raw = data.get("pip_clip")
         pip = PipClip.from_dict(pip_raw) if pip_raw else None
+        aud_raw = data.get("audio_track")
+        audio = AudioTrack.from_dict(aud_raw) if aud_raw else None
         return cls(
             clips=clips,
             pip_clip=pip,
+            audio_track=audio,
+            gopro_audio_volume=float(data.get("gopro_audio_volume", 1.0)),
             telemetry_offset_s=float(data.get("telemetry_offset_s", 0.0)),
         )

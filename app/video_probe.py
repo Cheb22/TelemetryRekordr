@@ -318,6 +318,71 @@ def probe_video(path: str | Path, ffprobe_bin: Optional[str] = None) -> MediaInf
     return parse_ffprobe_json(payload, video_path)
 
 
+@dataclass
+class AudioInfo:
+    """Probed metadata for an imported audio/music file (MP3, WAV, M4A, etc.)."""
+
+    path: str
+    duration: float
+    codec: str = "mp3"
+    sample_rate: int = 44100
+    channels: int = 2
+
+
+def probe_audio(path: str | Path, ffprobe_bin: Optional[str] = None) -> AudioInfo:
+    """Invoke ffprobe on an audio file (MP3, WAV, AAC, M4A, FLAC, OGG) and return AudioInfo."""
+    audio_path = Path(path)
+    if not audio_path.is_file():
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+
+    cmd = [
+        ffprobe_bin or get_ffprobe_path(),
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(audio_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        **_subprocess_no_window_kwargs(),
+    )
+    if proc.returncode != 0:
+        log_ffmpeg_failure(cmd, proc.returncode, proc.stderr, context="ffprobe audio failed")
+        raise RuntimeError(f"ffprobe failed for '{audio_path.name}': {proc.stderr.strip()}")
+
+    payload = json.loads(proc.stdout)
+    streams = payload.get("streams") or []
+    fmt = payload.get("format") or {}
+    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if audio_stream is None:
+        raise ValueError(f"No audio stream found in file: {audio_path}")
+
+    duration = 0.0
+    for cand in (fmt.get("duration"), audio_stream.get("duration")):
+        if cand is not None:
+            try:
+                val = float(cand)
+                if val > 0.0:
+                    duration = val
+                    break
+            except (ValueError, TypeError):
+                pass
+
+    return AudioInfo(
+        path=str(audio_path),
+        duration=duration,
+        codec=str(audio_stream.get("codec_name") or audio_path.suffix.lstrip(".") or "audio"),
+        sample_rate=int(audio_stream.get("sample_rate") or 44100),
+        channels=int(audio_stream.get("channels") or 2),
+    )
+
+
 def collect_video_files(inputs: Sequence[str | Path], recursive: bool = False) -> List[Path]:
     """Expand files and directories into a sorted list of supported video file paths."""
     collected: List[Path] = []

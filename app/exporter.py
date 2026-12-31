@@ -20,6 +20,12 @@ from app.gauge_layout import GaugeLayout
 from app.logging_setup import log_ffmpeg_failure
 from app.overlay_renderer import OverlayRenderer
 from app.paths import get_ffmpeg_path
+from app.stabilizer import (
+    StabilizationSettings,
+    analyze_clip_stabilization,
+    build_stabilize_video_filter,
+    probe_stabilization_support,
+)
 from app.timeline import Timeline
 from app.video_probe import build_encoder_args, get_encoder_profile
 
@@ -353,7 +359,8 @@ def estimate_export_size_mb(
         audio_kbps = 0
     else:
         vid_kbps = compute_target_bitrate_kbps(timeline, export_settings, width, height, fps)
-        any_audio = any(c.media_info.has_audio for c in timeline.clips)
+        has_music = bool(timeline.audio_track and timeline.audio_track.enabled and timeline.audio_track.source_path)
+        any_audio = any(c.media_info.has_audio for c in timeline.clips) or has_music
         audio_kbps = 192 if any_audio else 0
 
     est_bytes = ((vid_kbps + audio_kbps) * 1000.0 / 8.0) * total_dur
@@ -393,6 +400,8 @@ def build_ffmpeg_command(
     layout: Optional[GaugeLayout] = None,
     has_overlay: bool = True,
     ffmpeg_bin: Optional[str] = None,
+    stabilization: Optional[StabilizationSettings] = None,
+    stabilization_trf_map: Optional[Dict[int, Path]] = None,
 ) -> Tuple[List[str], int, int, float]:
     """Build a complete single-pass FFmpeg command line.
 
@@ -465,13 +474,20 @@ def build_ffmpeg_command(
         cmd.append(export_settings.output_path)
         return (cmd, width, height, total_dur)
 
-    # Mode 2: Full single-pass video + timeline splice + PiP + grading + audio + RGBA overlay pipe
+    # Mode 2: Full single-pass video + timeline splice + stabilization + PiP + grading + audio/music + RGBA overlay pipe
     segs = timeline.segments()
     if not segs:
         raise ValueError("Cannot export video: timeline has no clips.")
 
     total_dur = timeline.total_duration()
-    any_audio = any(seg.clip.media_info.has_audio for seg in segs)
+    any_cam_audio = any(seg.clip.media_info.has_audio for seg in segs)
+    music = timeline.audio_track
+    has_music = bool(music is not None and music.enabled and music.source_path and music.volume > 0.001)
+    use_cam_audio = any_cam_audio and timeline.gopro_audio_volume > 0.001
+    any_out_audio = use_cam_audio or has_music
+
+    stab = stabilization if (stabilization is not None and stabilization.enabled) else None
+    trf_map = stabilization_trf_map or {}
 
     cmd = [
         ffmpeg,
@@ -484,10 +500,16 @@ def build_ffmpeg_command(
     ]
     filter_parts: List[str] = []
 
-    # 1. Add primary clip inputs
+    # 1. Add primary clip inputs (seek with -ss/-t when using 2-pass vidstab so .trf frames match 1:1)
+    pre_trimmed_indices: set[int] = set()
     for seg in segs:
         if export_settings.use_hwaccel:
             cmd.extend(["-hwaccel", "auto"])
+        if stab is not None and stab.engine == "vidstab" and seg.clip_index in trf_map:
+            assert seg.clip.out_point is not None
+            dur_clip = max(0.1, seg.clip.out_point - seg.clip.in_point)
+            cmd.extend(["-ss", f"{max(0.0, seg.clip.in_point):.4f}", "-t", f"{dur_clip:.4f}"])
+            pre_trimmed_indices.add(seg.clip_index)
         cmd.extend(["-i", seg.clip.source_path])
 
     next_input_idx = len(segs)
@@ -502,7 +524,16 @@ def build_ffmpeg_command(
         pip_idx = next_input_idx
         next_input_idx += 1
 
-    # 3. Optional raw RGBA overlay pipe on stdin
+    # 3. Optional background MP3 / music input
+    music_idx: Optional[int] = None
+    if has_music and music is not None:
+        if music.loop:
+            cmd.extend(["-stream_loop", "-1"])
+        cmd.extend(["-i", music.source_path])
+        music_idx = next_input_idx
+        next_input_idx += 1
+
+    # 4. Optional raw RGBA overlay pipe on stdin
     overlay_idx: Optional[int] = None
     if has_overlay:
         cmd.extend(
@@ -522,45 +553,52 @@ def build_ffmpeg_command(
         overlay_idx = next_input_idx
         next_input_idx += 1
 
-    # 4. Per-clip trim, speed, scale/crop, fps, timebase & audio prep
+    # 5. Per-clip trim, stabilization, speed, scale/crop, fps, timebase & audio prep
     for seg in segs:
         i = seg.clip_index
         clip = seg.clip
         assert clip.out_point is not None
 
-        v_chain = [
-            f"trim=start={clip.in_point:.4f}:end={clip.out_point:.4f}",
-            f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
-            f"scale={width}:{height}:force_original_aspect_ratio=increase",
-            f"crop={width}:{height}",
-            "setsar=1",
-            f"fps={target_fps}",
-            "settb=AVTB",
-            "format=yuv420p",
-        ]
+        v_chain: List[str] = []
+        if i not in pre_trimmed_indices:
+            v_chain.append(f"trim=start={clip.in_point:.4f}:end={clip.out_point:.4f}")
+        if stab is not None:
+            stab_flt = build_stabilize_video_filter(stab, trf_path=trf_map.get(i))
+            if stab_flt:
+                v_chain.append(stab_flt)
+        v_chain.extend(
+            [
+                f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
+                f"scale={width}:{height}:force_original_aspect_ratio=increase",
+                f"crop={width}:{height}",
+                "setsar=1",
+                f"fps={target_fps}",
+                "settb=AVTB",
+                "format=yuv420p",
+            ]
+        )
         filter_parts.append(f"[{i}:v]{','.join(v_chain)}[v{i}]")
 
-        if any_audio:
+        if use_cam_audio:
             if clip.media_info.has_audio:
-                a_chain = [
-                    f"atrim=start={clip.in_point:.4f}:end={clip.out_point:.4f}",
-                    "asetpts=PTS-STARTPTS",
-                ]
+                a_chain: List[str] = []
+                if i not in pre_trimmed_indices:
+                    a_chain.append(f"atrim=start={clip.in_point:.4f}:end={clip.out_point:.4f}")
+                a_chain.append("asetpts=PTS-STARTPTS")
                 atempo = build_atempo_chain(clip.speed)
                 if atempo:
                     a_chain.append(atempo)
                 a_chain.append("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo")
                 filter_parts.append(f"[{i}:a]{','.join(a_chain)}[a{i}]")
             else:
-                # Generate clean silence matching clip output duration so acrossfade never fails
                 dur = max(0.05, clip.output_duration)
                 filter_parts.append(
                     f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=duration={dur:.4f},asetpts=PTS-STARTPTS[a{i}]"
                 )
 
-    # 5. Splice clips with xfade / acrossfade (or direct concat when transition == none)
+    # 6. Splice clips with xfade / acrossfade (or direct concat when transition == none)
     curr_v = "v0"
-    curr_a = "a0" if any_audio else None
+    curr_a = "a0" if use_cam_audio else None
 
     for idx in range(1, len(segs)):
         seg = segs[idx]
@@ -574,7 +612,7 @@ def build_ffmpeg_command(
             filter_parts.append(f"[{curr_v}][v{idx}]concat=n=2:v=1:a=0[{next_v}]")
         curr_v = next_v
 
-        if any_audio and curr_a is not None:
+        if use_cam_audio and curr_a is not None:
             next_a = f"ax{idx}"
             if seg.effective_transition_in > 0.0 and seg.clip.transition_in != "none":
                 filter_parts.append(
@@ -584,13 +622,13 @@ def build_ffmpeg_command(
                 filter_parts.append(f"[{curr_a}][a{idx}]concat=n=2:v=0:a=1[{next_a}]")
             curr_a = next_a
 
-    # 6. Colour grading / 3D LUT on main video
+    # 7. Colour grading / 3D LUT on main video
     color_filter = build_video_filter(color_settings)
     if color_filter:
         filter_parts.append(f"[{curr_v}]{color_filter}[v_graded]")
         curr_v = "v_graded"
 
-    # 7. Optional Multi-Cam PiP overlay
+    # 8. Optional Multi-Cam PiP overlay
     if pip_idx is not None and pip is not None:
         assert pip.out_point is not None
         pip_w = max(32, (int(round(pip.width * width)) // 2) * 2)
@@ -627,28 +665,62 @@ def build_ffmpeg_command(
         )
         curr_v = "v_with_pip"
 
-    # 8. Composite RGBA telemetry overlay piped from stdin
+    # 9. Composite RGBA telemetry overlay piped from stdin
     if overlay_idx is not None:
         filter_parts.append(
             f"[{curr_v}][{overlay_idx}:v]overlay=x=0:y=0:shortest=1:eof_action=repeat[v_out]"
         )
         curr_v = "v_out"
 
-    # 9. Optional wind-noise audio cleanup
-    if any_audio and curr_a is not None:
-        audio_filter = build_audio_filter(color_settings.wind_noise_reduction)
-        if audio_filter:
-            filter_parts.append(f"[{curr_a}]{audio_filter}[a_out]")
+    # 10. GoPro audio cleanup/volume + optional MP3 music mixing
+    if use_cam_audio and curr_a is not None:
+        cam_filters: List[str] = []
+        wind_flt = build_audio_filter(color_settings.wind_noise_reduction)
+        if wind_flt:
+            cam_filters.append(wind_flt)
+        if abs(timeline.gopro_audio_volume - 1.0) >= 0.005:
+            cam_filters.append(f"volume={timeline.gopro_audio_volume:.3f}")
+        if cam_filters:
+            filter_parts.append(f"[{curr_a}]{','.join(cam_filters)}[a_cam]")
+            curr_a = "a_cam"
+
+    if has_music and music_idx is not None and music is not None:
+        music_dur = max(0.05, total_dur - music.start_offset_s)
+        m_chain = [
+            f"atrim=start={music.trim_in_s:.4f}:duration={music_dur:.4f}",
+            "asetpts=PTS-STARTPTS",
+        ]
+        if music.fade_in_s > 0.05:
+            fi = min(music.fade_in_s, music_dur * 0.45)
+            m_chain.append(f"afade=t=in:st=0:d={fi:.3f}")
+        if music.fade_out_s > 0.05 and music_dur > 0.2:
+            fo = min(music.fade_out_s, music_dur * 0.45)
+            fo_st = max(0.0, music_dur - fo)
+            m_chain.append(f"afade=t=out:st={fo_st:.3f}:d={fo:.3f}")
+        if abs(music.volume - 1.0) >= 0.005:
+            m_chain.append(f"volume={music.volume:.3f}")
+        if music.start_offset_s > 0.01:
+            delay_ms = int(round(music.start_offset_s * 1000.0))
+            m_chain.append(f"adelay={delay_ms}|{delay_ms}")
+        m_chain.append("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo")
+        filter_parts.append(f"[{music_idx}:a]{','.join(m_chain)}[a_music]")
+
+        if use_cam_audio and curr_a is not None:
+            filter_parts.append(
+                f"[{curr_a}][a_music]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95[a_out]"
+            )
             curr_a = "a_out"
+        else:
+            curr_a = "a_music"
 
     cmd.extend(["-filter_complex", ";".join(filter_parts)])
     cmd.extend(["-map", f"[{curr_v}]"])
-    if any_audio and curr_a is not None:
+    if any_out_audio and curr_a is not None:
         cmd.extend(["-map", f"[{curr_a}]"])
     else:
         cmd.append("-an")
 
-    # 10. Dynamic vendor-specific video encoder args with source-aware bitrate sizing
+    # 11. Dynamic vendor-specific video encoder args with source-aware bitrate sizing
     target_kbps = compute_target_bitrate_kbps(timeline, export_settings, width, height, target_fps)
     cmd.extend(
         build_encoder_args(
@@ -658,7 +730,7 @@ def build_ffmpeg_command(
         )
     )
 
-    if any_audio:
+    if any_out_audio:
         cmd.extend(["-c:a", "aac", "-b:a", "192k", "-ar", "48000"])
 
     if export_settings.output_path.lower().endswith(".mp4"):
@@ -722,6 +794,7 @@ class VideoExporter:
         export_settings: ExportSettings,
         series: Optional[TelemetrySeries] = None,
         ffmpeg_bin: Optional[str] = None,
+        stabilization: Optional[StabilizationSettings] = None,
     ) -> None:
         self.timeline = timeline
         self.layout = layout
@@ -729,10 +802,12 @@ class VideoExporter:
         self.export_settings = export_settings
         self.series = series
         self.ffmpeg_bin = ffmpeg_bin or get_ffmpeg_path()
+        self.stabilization = stabilization
 
         self._cancel_event = threading.Event()
         self._proc: Optional[subprocess.Popen] = None
         self._proc_lock = threading.Lock()
+        self._trf_map: Dict[int, Path] = {}
 
     def cancel(self) -> None:
         """Request immediate graceful cancellation of the active export."""
@@ -780,6 +855,8 @@ class VideoExporter:
             layout=self.layout,
             has_overlay=has_overlay,
             ffmpeg_bin=self.ffmpeg_bin,
+            stabilization=self.stabilization,
+            stabilization_trf_map=self._trf_map,
         )
 
         out_path = Path(settings.output_path)
@@ -993,13 +1070,121 @@ class VideoExporter:
             encoder_used=settings.encoder_name,
         )
 
+    def _prepare_stabilization(
+        self,
+        progress_cb: Optional[Callable[[ExportProgress], None]] = None,
+    ) -> Optional[ExportResult]:
+        """Run Pass 1 vidstabdetect for any clip missing a cached .trf file."""
+        preset = self.export_settings.resolved_preset()
+        if preset.mode != "video" or self.stabilization is None or not self.stabilization.enabled:
+            return None
+
+        has_vidstab, has_deshake = probe_stabilization_support(self.ffmpeg_bin)
+        if self.stabilization.engine == "vidstab" and not has_vidstab:
+            if has_deshake:
+                logger.warning("vidstab filter unavailable in FFmpeg; falling back to 1-pass deshake.")
+                self.stabilization = StabilizationSettings.from_dict(self.stabilization.to_dict())
+                self.stabilization.engine = "deshake"
+                return None
+            logger.warning("Neither vidstab nor deshake available; disabling stabilization.")
+            self.stabilization = StabilizationSettings(enabled=False)
+            return None
+
+        if self.stabilization.engine != "vidstab":
+            return None
+
+        segs = self.timeline.segments()
+        n = len(segs)
+        total_dur = self.timeline.total_duration()
+        start_wall = time.monotonic()
+
+        for idx, seg in enumerate(segs):
+            if self._cancel_event.is_set():
+                return ExportResult(
+                    success=False,
+                    output_path=self.export_settings.output_path,
+                    encoder_used=self.export_settings.encoder_name,
+                    cancelled=True,
+                    error_message="Export cancelled during stabilization analysis.",
+                )
+            clip = seg.clip
+            assert clip.out_point is not None
+
+            def _clip_prog(frac: float, c_idx: int = idx) -> None:
+                if progress_cb is not None:
+                    overall = (c_idx + frac) / float(max(1, n))
+                    progress_cb(
+                        ExportProgress(
+                            fraction=overall * 0.35,  # Pass 1 occupies 0..35%, Pass 2 occupies 35..100%
+                            elapsed_s=time.monotonic() - start_wall,
+                            encoded_time_s=0.0,
+                            total_duration_s=total_dur,
+                            speed_x=0.0,
+                            status_text=f"Pass 1/2: Stabilizing clip {c_idx + 1}/{n} ({frac * 100:.0f}%)",
+                        )
+                    )
+
+            try:
+                trf_path = analyze_clip_stabilization(
+                    source_path=clip.source_path,
+                    in_point=clip.in_point,
+                    out_point=clip.out_point,
+                    settings=self.stabilization,
+                    ffmpeg_bin=self.ffmpeg_bin,
+                    progress_cb=_clip_prog,
+                    cancel_check=self._cancel_event.is_set,
+                )
+                self._trf_map[seg.clip_index] = trf_path
+            except Exception as exc:
+                if self._cancel_event.is_set():
+                    return ExportResult(
+                        success=False,
+                        output_path=self.export_settings.output_path,
+                        encoder_used=self.export_settings.encoder_name,
+                        cancelled=True,
+                        error_message="Export cancelled by user.",
+                    )
+                return ExportResult(
+                    success=False,
+                    output_path=self.export_settings.output_path,
+                    encoder_used=self.export_settings.encoder_name,
+                    error_message=f"Stabilization Pass 1 failed: {exc}",
+                    stderr_tail=str(exc),
+                )
+        return None
+
     def run(
         self,
         progress_cb: Optional[Callable[[ExportProgress], None]] = None,
         fallback_confirm_cb: Optional[Callable[[str, str], bool]] = None,
     ) -> ExportResult:
-        """Run export; if a hardware encoder fails at runtime, fall back to libx264."""
-        result = self._run_single_attempt(self.export_settings, progress_cb=progress_cb)
+        """Run export (with optional stabilization Pass 1) and automatic GPU-to-libx264 fallback."""
+        stab_err = self._prepare_stabilization(progress_cb=progress_cb)
+        if stab_err is not None:
+            return stab_err
+
+        had_2pass = bool(self._trf_map)
+
+        def _mapped_progress(prog: ExportProgress) -> None:
+            if progress_cb is None:
+                return
+            if had_2pass and prog.fraction < 1.0:
+                remapped = 0.35 + prog.fraction * 0.65
+                progress_cb(
+                    ExportProgress(
+                        fraction=remapped,
+                        elapsed_s=prog.elapsed_s,
+                        encoded_time_s=prog.encoded_time_s,
+                        total_duration_s=prog.total_duration_s,
+                        speed_x=prog.speed_x,
+                        status_text=f"Pass 2/2: {prog.status_text}",
+                        eta_s=prog.eta_s,
+                    )
+                )
+            else:
+                progress_cb(prog)
+
+        result = self._run_single_attempt(self.export_settings, progress_cb=_mapped_progress)
         if result.success or result.cancelled:
             return result
 

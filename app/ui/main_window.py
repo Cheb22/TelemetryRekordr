@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from PySide6.QtCore import Qt, QThreadPool, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog,
     QMainWindow,
@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from app import APP_NAME, APP_VERSION, PROJECT_EXT
 from app.exporter import ExportProgress, ExportResult, ExportSettings, estimate_export_size_mb
 from app.fit_parser import TelemetrySample, TelemetrySeries, parse_fit_file
-from app.gauge_layout import GaugeLayout
+from app.gauge_layout import OVERLAY_THEMES, GaugeLayout
 from app.paths import (
     get_ffmpeg_path,
     get_ffprobe_path,
@@ -30,6 +30,8 @@ from app.paths import (
     has_ffmpeg,
 )
 from app.project import StudioProject
+from app.stabilizer import STABILIZATION_PRESETS
+from app.timeline import AudioTrack
 from app.ui.inspector_panel import InspectorPanel
 from app.ui.preview_canvas import PreviewCanvas
 from app.ui.timeline_widget import TimelineWidget
@@ -38,12 +40,14 @@ from app.ui.workers import (
     ExportThread,
     FrameDecodeWorker,
     PreviewStreamThread,
+    StabilizeAnalyzeThread,
     ThumbnailWorker,
 )
 from app.video_probe import (
     EncoderProfile,
     collect_video_files,
     group_gopro_chapters,
+    probe_audio,
     probe_video,
 )
 
@@ -75,8 +79,14 @@ class MainWindow(QMainWindow):
         self._thumb_pool.setMaxThreadCount(2)
 
         self._preview_stream: Optional[PreviewStreamThread] = None
+        self._stabilize_thread: Optional[StabilizeAnalyzeThread] = None
         self._export_thread: Optional[ExportThread] = None
         self._encoder_probe_thread: Optional[EncoderProbeThread] = None
+
+        self._is_preview_fullscreen: bool = False
+        self._was_maximized_before_fs: bool = False
+        self._saved_main_sizes: List[int] = []
+        self._saved_left_sizes: List[int] = []
 
         # Fallback timer used only when playing overlay-only (no video clips)
         self._play_timer = QTimer(self)
@@ -85,9 +95,11 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._build_menus()
+        self._setup_shortcuts()
         self._start_encoder_probe()
         self._update_status_bar()
         self._refresh_size_estimate()
+        self._refresh_workflow_checklist()
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -96,15 +108,17 @@ class MainWindow(QMainWindow):
         central = QWidget(self)
         self.setCentralWidget(central)
 
-        main_splitter = QSplitter(Qt.Horizontal, central)
+        self._main_splitter = QSplitter(Qt.Horizontal, central)
 
         # Left column: Preview Canvas (top) + Timeline & Splicer Strip (bottom)
-        left_splitter = QSplitter(Qt.Vertical)
+        self._left_splitter = QSplitter(Qt.Vertical)
         self.preview_canvas = PreviewCanvas(self.project.active_layout, self)
         self.preview_canvas.layout_changed.connect(self._on_canvas_layout_changed)
         self.preview_canvas.gauge_selected.connect(self._on_gauge_selected)
         self.preview_canvas.before_after_toggled.connect(self._on_canvas_before_after)
-        left_splitter.addWidget(self.preview_canvas)
+        self.preview_canvas.fullscreen_toggled.connect(self.set_preview_fullscreen)
+        self.preview_canvas.play_toggle_requested.connect(self._toggle_playback)
+        self._left_splitter.addWidget(self.preview_canvas)
 
         self.timeline_widget = TimelineWidget(self.project.timeline, self)
         self.timeline_widget.play_toggled.connect(self._on_play_toggled)
@@ -116,19 +130,26 @@ class MainWindow(QMainWindow):
         self.timeline_widget.track_canvas.highlight_clicked.connect(
             lambda t, lbl: self.statusBar().showMessage(f"Jumped to highlight: {lbl}", 4000)
         )
-        left_splitter.addWidget(self.timeline_widget)
-        left_splitter.setStretchFactor(0, 4)
-        left_splitter.setStretchFactor(1, 1)
+        self._left_splitter.addWidget(self.timeline_widget)
+        self._left_splitter.setStretchFactor(0, 4)
+        self._left_splitter.setStretchFactor(1, 1)
 
-        main_splitter.addWidget(left_splitter)
+        self._main_splitter.addWidget(self._left_splitter)
 
         # Right column: Tabbed Inspector
         self.inspector = InspectorPanel(
             layout=self.project.active_layout,
             color_settings=self.project.color_settings,
             export_settings=self.project.export_settings,
+            stabilization=self.project.stabilization,
             parent=self,
         )
+        self.inspector.import_videos_requested.connect(self._on_import_videos)
+        self.inspector.import_folder_requested.connect(self._on_import_folder)
+        self.inspector.stabilization_changed.connect(self._on_stabilization_changed)
+        self.inspector.stabilize_analyze_requested.connect(self._on_stabilize_analyze)
+        self.inspector.stabilize_cancel_requested.connect(self._on_stabilize_cancel)
+
         self.inspector.fit_import_requested.connect(self._on_import_fit)
         self.inspector.auto_sync_requested.connect(self._on_auto_sync)
         self.inspector.offset_changed.connect(self._on_offset_changed)
@@ -136,23 +157,76 @@ class MainWindow(QMainWindow):
         self.inspector.sync_offset_nudge_requested.connect(self._on_sync_offset_nudge)
         self.inspector.layout_settings_changed.connect(self._on_layout_settings_changed)
         self.inspector.gauge_visibility_changed.connect(self._on_gauge_visibility_changed)
+        self.inspector.style_preset_applied.connect(self._on_style_preset_applied)
         self.inspector.save_layout_requested.connect(self._on_save_layout_json)
         self.inspector.load_layout_requested.connect(self._on_load_layout_json)
         self.inspector.reset_layout_requested.connect(self._on_reset_layout)
+
         self.inspector.color_settings_changed.connect(self._on_color_settings_changed)
         self.inspector.before_after_requested.connect(self.preview_canvas.set_before_after)
+        self.inspector.music_import_requested.connect(self._on_import_music)
+        self.inspector.music_remove_requested.connect(self._on_remove_music)
+        self.inspector.audio_mix_changed.connect(self._on_audio_mix_changed)
+
         self.inspector.export_mode_changed.connect(self._on_export_mode_changed)
         self.inspector.export_config_changed.connect(self._refresh_size_estimate)
         self.inspector.export_started.connect(self._on_start_export)
         self.inspector.export_cancelled.connect(self._on_cancel_export)
-        main_splitter.addWidget(self.inspector)
+        self._main_splitter.addWidget(self.inspector)
 
-        main_splitter.setStretchFactor(0, 3)
-        main_splitter.setStretchFactor(1, 1)
+        self._main_splitter.setStretchFactor(0, 3)
+        self._main_splitter.setStretchFactor(1, 1)
 
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(main_splitter)
+        layout.addWidget(self._main_splitter)
+
+    def _setup_shortcuts(self) -> None:
+        sc_fs = QShortcut(QKeySequence("F11"), self)
+        sc_fs.activated.connect(lambda: self.set_preview_fullscreen(not self._is_preview_fullscreen))
+
+        sc_esc = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        sc_esc.activated.connect(self._on_escape_pressed)
+
+    def _on_escape_pressed(self) -> None:
+        if self._is_preview_fullscreen:
+            self.set_preview_fullscreen(False)
+
+    def _toggle_playback(self) -> None:
+        is_playing = self._preview_stream is not None or self._play_timer.isActive()
+        self.timeline_widget.set_playing(not is_playing)
+        self._on_play_toggled(not is_playing)
+
+    def set_preview_fullscreen(self, active: bool) -> None:
+        """Toggle full-screen preview mode hiding inspector, timeline, and window chrome."""
+        if active == self._is_preview_fullscreen:
+            return
+        self._is_preview_fullscreen = active
+
+        if active:
+            self._was_maximized_before_fs = self.isMaximized()
+            self._saved_main_sizes = self._main_splitter.sizes()
+            self._saved_left_sizes = self._left_splitter.sizes()
+            self.menuBar().setVisible(False)
+            self.statusBar().setVisible(False)
+            self.timeline_widget.setVisible(False)
+            self.inspector.setVisible(False)
+            self.showFullScreen()
+            self.preview_canvas.set_fullscreen_state(True)
+        else:
+            self.preview_canvas.set_fullscreen_state(False)
+            self.menuBar().setVisible(True)
+            self.statusBar().setVisible(True)
+            self.timeline_widget.setVisible(True)
+            self.inspector.setVisible(True)
+            if self._was_maximized_before_fs:
+                self.showMaximized()
+            else:
+                self.showNormal()
+            if self._saved_main_sizes:
+                self._main_splitter.setSizes(self._saved_main_sizes)
+            if self._saved_left_sizes:
+                self._left_splitter.setSizes(self._saved_left_sizes)
 
     def _build_menus(self) -> None:
         menu_bar = self.menuBar()
@@ -194,13 +268,22 @@ class MainWindow(QMainWindow):
         act_imp_fit.triggered.connect(self._on_import_fit)
         m_file.addAction(act_imp_fit)
 
+        act_imp_music = QAction("Import Background Music (MP3/WAV)…", self)
+        act_imp_music.triggered.connect(self._on_import_music)
+        m_file.addAction(act_imp_music)
+
         m_file.addSeparator()
         act_exit = QAction("E&xit", self)
         act_exit.triggered.connect(self.close)
         m_file.addAction(act_exit)
 
-        # Layout Menu
-        m_layout = menu_bar.addMenu("&Layout")
+        # View & Layout Menu
+        m_layout = menu_bar.addMenu("&View && Layout")
+        act_fs = QAction("Toggle Full-Screen Preview (F11)", self)
+        act_fs.triggered.connect(lambda: self.set_preview_fullscreen(not self._is_preview_fullscreen))
+        m_layout.addAction(act_fs)
+        m_layout.addSeparator()
+
         act_reset_16 = QAction("Reset 16:9 Gauge Layout", self)
         act_reset_16.triggered.connect(lambda: self._reset_aspect_layout("16:9"))
         m_layout.addAction(act_reset_16)
@@ -366,12 +449,7 @@ class MainWindow(QMainWindow):
         self.inspector.set_fit_status(
             f"{Path(path).name} — {series.duration_s / 60:.1f} min | Sensors: {sensors_str} | {len(highlights)} highlight(s)"
         )
-        self.inspector.sync_from_models(
-            self.project.active_layout,
-            self.project.color_settings,
-            self.project.export_settings,
-            offset_s=self.project.timeline.telemetry_offset_s,
-        )
+        self._sync_inspector_all()
         self._refresh_highlights_and_overlays()
         self._update_status_bar()
 
@@ -470,6 +548,7 @@ class MainWindow(QMainWindow):
             self._launch_scrub_decode()
 
     def _on_play_toggled(self, playing: bool) -> None:
+        self.preview_canvas.set_playing_state(playing)
         if not playing:
             self._play_timer.stop()
             self._stop_preview_stream()
@@ -478,6 +557,7 @@ class MainWindow(QMainWindow):
         total_vid = self.project.timeline.total_duration()
         if total_vid <= 0.0 and self.series is None:
             self.timeline_widget.set_playing(False)
+            self.preview_canvas.set_playing_state(False)
             return
 
         # Restart from 0 if playhead is at the very end
@@ -490,7 +570,7 @@ class MainWindow(QMainWindow):
             self._play_timer.start()
             return
 
-        # Real-time streaming FFmpeg preview playback with clips, speeds, transitions & PiP
+        # Real-time streaming FFmpeg preview playback with clips, speeds, transitions, stabilization & PiP
         self._stop_preview_stream()
         pw, ph = self.preview_canvas.preview_size
         stream = PreviewStreamThread(
@@ -500,6 +580,7 @@ class MainWindow(QMainWindow):
             preview_h=ph,
             color_settings=self.project.color_settings,
             fps=24,
+            stabilization=self.project.stabilization,
             parent=self,
         )
         stream.frame_ready.connect(self._on_stream_frame_ready)
@@ -519,10 +600,12 @@ class MainWindow(QMainWindow):
     def _on_stream_ended(self) -> None:
         self._stop_preview_stream()
         self.timeline_widget.set_playing(False)
+        self.preview_canvas.set_playing_state(False)
 
     def _on_stream_error(self, message: str) -> None:
         self._stop_preview_stream()
         self.timeline_widget.set_playing(False)
+        self.preview_canvas.set_playing_state(False)
         self.statusBar().showMessage(f"Preview playback error: {message}", 6000)
 
     def _on_playback_tick(self) -> None:
@@ -532,6 +615,7 @@ class MainWindow(QMainWindow):
         if total <= 0.0:
             self._play_timer.stop()
             self.timeline_widget.set_playing(False)
+            self.preview_canvas.set_playing_state(False)
             return
 
         self._playhead += 0.066
@@ -539,6 +623,7 @@ class MainWindow(QMainWindow):
             self._playhead = 0.0
             self._play_timer.stop()
             self.timeline_widget.set_playing(False)
+            self.preview_canvas.set_playing_state(False)
 
         self.timeline_widget.set_playhead(self._playhead)
         self._refresh_overlays_and_sync_map()
@@ -547,16 +632,147 @@ class MainWindow(QMainWindow):
         if self._preview_stream is not None:
             self._stop_preview_stream()
             self.timeline_widget.set_playing(False)
+            self.preview_canvas.set_playing_state(False)
         self._playhead = t
         self._request_preview_refresh()
 
     # ------------------------------------------------------------------
-    # Inspector & Canvas Synchronization
+    # Inspector, Workflow, Stabilization, Style & Music Synchronization
     # ------------------------------------------------------------------
+    def _refresh_workflow_checklist(self) -> None:
+        stab = self.project.stabilization
+        stab_preset = STABILIZATION_PRESETS.get(stab.preset)
+        stab_label = stab_preset.name if stab_preset else stab.preset
+        theme_preset = OVERLAY_THEMES.get(self.project.active_layout.theme)
+        theme_label = theme_preset.name if theme_preset else self.project.active_layout.theme
+        aud = self.project.timeline.audio_track
+        music_name = Path(aud.source_path).name if (aud and aud.enabled) else None
+        self.inspector.update_workflow_checklist(
+            clip_count=len(self.project.timeline.clips),
+            stab_enabled=stab.enabled,
+            stab_name=stab_label,
+            has_fit=self.series is not None,
+            theme_name=theme_label,
+            music_name=music_name,
+        )
+
+    def _sync_inspector_all(self) -> None:
+        self.inspector.sync_from_models(
+            self.project.active_layout,
+            self.project.color_settings,
+            self.project.export_settings,
+            offset_s=self.project.timeline.telemetry_offset_s,
+            stabilization=self.project.stabilization,
+            audio_track=self.project.timeline.audio_track,
+            gopro_volume=self.project.timeline.gopro_audio_volume,
+        )
+        self._refresh_workflow_checklist()
+
+    def _on_stabilization_changed(self) -> None:
+        stab = self.project.stabilization
+        if not stab.enabled:
+            self.inspector.set_stabilization_status(
+                "Stabilization Off — pick a preset above to smooth GoPro shake"
+            )
+        elif stab.engine == "deshake":
+            self.inspector.set_stabilization_status(
+                "Fast 1-Pass Deshake enabled — applies automatically on preview & export"
+            )
+        else:
+            preset_name = STABILIZATION_PRESETS.get(stab.preset).name if stab.preset in STABILIZATION_PRESETS else stab.preset
+            self.inspector.set_stabilization_status(
+                f"{preset_name} enabled — click 'Analyze Clips Now' or it will auto-analyze during export."
+            )
+        self._refresh_workflow_checklist()
+
+    def _on_stabilize_analyze(self) -> None:
+        if not self.project.timeline.clips:
+            QMessageBox.information(self, "Stabilization", "Import at least one video clip first.")
+            return
+        if not has_ffmpeg():
+            QMessageBox.critical(self, "FFmpeg Missing", "FFmpeg executable was not found.")
+            return
+        if self._stabilize_thread is not None and self._stabilize_thread.isRunning():
+            return
+
+        self.inspector.set_stabilization_status("Starting Pass 1 motion analysis…", progress=0.0, running=True)
+        self._stabilize_thread = StabilizeAnalyzeThread(
+            timeline=self.project.timeline,
+            stabilization=self.project.stabilization,
+            parent=self,
+        )
+        self._stabilize_thread.progress_changed.connect(
+            lambda f, txt: self.inspector.set_stabilization_status(txt, progress=f, running=True)
+        )
+        self._stabilize_thread.analysis_finished.connect(self._on_stabilize_finished)
+        self._stabilize_thread.start()
+
+    def _on_stabilize_cancel(self) -> None:
+        if self._stabilize_thread is not None and self._stabilize_thread.isRunning():
+            self._stabilize_thread.cancel()
+            self.inspector.set_stabilization_status("Cancelling analysis…", running=True)
+
+    def _on_stabilize_finished(self, success: bool, message: str) -> None:
+        self.inspector.set_stabilization_status(message, progress=1.0 if success else None, running=False)
+        self.statusBar().showMessage(message, 5000)
+
+    def _on_style_preset_applied(self, theme_id: str) -> None:
+        self.project.sync_shared_layout_settings()
+        self.preview_canvas.rebuild_gauges()
+        self._refresh_workflow_checklist()
+        theme = OVERLAY_THEMES.get(theme_id)
+        if theme is not None:
+            self.statusBar().showMessage(f"Applied overlay style: {theme.name}", 4000)
+
+    def _on_import_music(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Background Music (MP3 / WAV / M4A)",
+            "",
+            "Audio Files (*.mp3 *.MP3 *.wav *.WAV *.m4a *.aac *.flac *.ogg);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            info = probe_audio(path)
+        except Exception as exc:
+            logger.exception("Failed probing audio file %s", path)
+            QMessageBox.critical(self, "Audio Import Error", str(exc))
+            return
+
+        self.project.timeline.audio_track = AudioTrack(
+            source_path=path,
+            duration=info.duration,
+            enabled=True,
+            volume=0.45,
+            loop=True,
+        )
+        # Default GoPro audio slightly reduced (85%) when mixing music for clean balance
+        if self.project.timeline.gopro_audio_volume >= 0.99:
+            self.project.timeline.gopro_audio_volume = 0.85
+        self._sync_inspector_all()
+        self._refresh_size_estimate()
+        self.statusBar().showMessage(
+            f"Loaded music track '{Path(path).name}' ({info.duration / 60:.1f} min) — adjust mix in Colour & Audio tab",
+            6000,
+        )
+
+    def _on_remove_music(self) -> None:
+        self.project.timeline.audio_track = None
+        self._sync_inspector_all()
+        self._refresh_size_estimate()
+        self.statusBar().showMessage("Removed background music track", 3000)
+
+    def _on_audio_mix_changed(self) -> None:
+        self.project.timeline.gopro_audio_volume = self.inspector.gopro_audio_volume()
+        self._refresh_workflow_checklist()
+        self._refresh_size_estimate()
+
     def _on_timeline_modified(self) -> None:
         if self._preview_stream is not None:
             self._stop_preview_stream()
             self.timeline_widget.set_playing(False)
+            self.preview_canvas.set_playing_state(False)
         total = self.project.timeline.total_duration()
         self._playhead = max(0.0, min(self._playhead, total))
         self.timeline_widget.set_playhead(self._playhead)
@@ -565,6 +781,7 @@ class MainWindow(QMainWindow):
         self._request_preview_refresh()
         self._update_status_bar()
         self._refresh_size_estimate()
+        self._refresh_workflow_checklist()
 
     def _on_auto_sync(self) -> None:
         if self.series is None:
@@ -661,12 +878,7 @@ class MainWindow(QMainWindow):
         self.preview_canvas.set_layout(
             self.project.active_layout, transparent_mode=self._transparent_preview
         )
-        self.inspector.sync_from_models(
-            self.project.active_layout,
-            self.project.color_settings,
-            self.project.export_settings,
-            offset_s=self.project.timeline.telemetry_offset_s,
-        )
+        self._sync_inspector_all()
         self._request_preview_refresh()
         self._refresh_size_estimate()
 
@@ -703,12 +915,7 @@ class MainWindow(QMainWindow):
         self.preview_canvas.set_layout(
             self.project.active_layout, transparent_mode=self._transparent_preview
         )
-        self.inspector.sync_from_models(
-            self.project.active_layout,
-            self.project.color_settings,
-            self.project.export_settings,
-            offset_s=self.project.timeline.telemetry_offset_s,
-        )
+        self._sync_inspector_all()
 
     def _on_reset_layout(self) -> None:
         self._reset_aspect_layout(self.project.active_aspect)
@@ -722,12 +929,7 @@ class MainWindow(QMainWindow):
         self.preview_canvas.set_layout(
             self.project.active_layout, transparent_mode=self._transparent_preview
         )
-        self.inspector.sync_from_models(
-            self.project.active_layout,
-            self.project.color_settings,
-            self.project.export_settings,
-            offset_s=self.project.timeline.telemetry_offset_s,
-        )
+        self._sync_inspector_all()
 
     # ------------------------------------------------------------------
     # Export Execution
@@ -764,6 +966,7 @@ class MainWindow(QMainWindow):
             color_settings=self.project.color_settings,
             export_settings=settings,
             series=self.series,
+            stabilization=self.project.stabilization,
         )
         self._export_thread.progress_changed.connect(self._on_export_progress)
         self._export_thread.export_finished.connect(self._on_export_finished)
@@ -804,6 +1007,7 @@ class MainWindow(QMainWindow):
         self._play_timer.stop()
         self._stop_preview_stream()
         self.timeline_widget.set_playing(False)
+        self.preview_canvas.set_playing_state(False)
         self.project = StudioProject()
         self.project_path = None
         self.series = None
@@ -814,12 +1018,7 @@ class MainWindow(QMainWindow):
         self.preview_canvas.set_layout(self.project.active_layout, transparent_mode=False)
         self.preview_canvas.set_video_frames(None, None)
         self.inspector.set_fit_status("No .fit telemetry loaded")
-        self.inspector.sync_from_models(
-            self.project.active_layout,
-            self.project.color_settings,
-            self.project.export_settings,
-            offset_s=0.0,
-        )
+        self._sync_inspector_all()
         self._update_status_bar()
         self._refresh_size_estimate()
 
@@ -856,12 +1055,7 @@ class MainWindow(QMainWindow):
             self.inspector.set_sync_map_series(None)
 
         self.preview_canvas.set_layout(self.project.active_layout, transparent_mode=False)
-        self.inspector.sync_from_models(
-            self.project.active_layout,
-            self.project.color_settings,
-            self.project.export_settings,
-            offset_s=self.project.timeline.telemetry_offset_s,
-        )
+        self._sync_inspector_all()
         self._on_timeline_modified()
 
     def _on_save_project(self) -> None:
@@ -907,6 +1101,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._play_timer.stop()
         self._stop_preview_stream()
+        if self._stabilize_thread is not None and self._stabilize_thread.isRunning():
+            self._stabilize_thread.cancel()
+            self._stabilize_thread.wait(2000)
         if self._export_thread is not None and self._export_thread.isRunning():
             self._export_thread.cancel()
             self._export_thread.wait(3000)

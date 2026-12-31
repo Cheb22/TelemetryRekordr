@@ -66,10 +66,11 @@ def test_main_window_launches_cleanly_in_dark_mode(qapp):
 
     assert win.isVisible()
     assert "TelemetryStudio" in win.windowTitle()
-    assert win.inspector.count() == 3
-    assert win.inspector.tabText(0) == "Telemetry & Sync"
-    assert win.inspector.tabText(1) == "Colour & Audio"
-    assert win.inspector.tabText(2) == "Export"
+    assert win.inspector.count() == 4
+    assert win.inspector.tabText(0) == "Workflow"
+    assert win.inspector.tabText(1) == "Telemetry & Sync"
+    assert win.inspector.tabText(2) == "Colour & Audio"
+    assert win.inspector.tabText(3) == "Export"
 
     # Switch between 9:16, Overlay Alpha, and 16:9 modes without errors
     win.inspector._set_export_mode("9:16")

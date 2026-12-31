@@ -1,4 +1,4 @@
-"""Serializable telemetry gauge layout descriptors and 16:9 / 9:16 preset management."""
+"""Serializable telemetry gauge layout descriptors, compact defaults, and VIRB-like style presets."""
 
 from __future__ import annotations
 
@@ -36,6 +36,54 @@ GAUGE_DISPLAY_NAMES: Dict[str, str] = {
 }
 
 
+@dataclass(frozen=True)
+class OverlayStylePreset:
+    """Visual style template inspired by Garmin VIRB Edit overlays."""
+
+    id: str
+    name: str
+    description: str
+    accent_hex: str
+    minimal_visible_only: bool = False  # If True, hides secondary metrics for a stripped-back HUD
+
+
+OVERLAY_THEMES: Dict[str, OverlayStylePreset] = {
+    "studio_dark": OverlayStylePreset(
+        id="studio_dark",
+        name="Studio Glass",
+        description="Compact translucent dark cards with FTP/HR zone accent bars",
+        accent_hex="#00b4d8",
+    ),
+    "virb_white": OverlayStylePreset(
+        id="virb_white",
+        name="VIRB All-White",
+        description="Classic Garmin VIRB crisp all-white text & route lines directly over video (no boxes)",
+        accent_hex="#f8fafc",
+    ),
+    "stripped_back": OverlayStylePreset(
+        id="stripped_back",
+        name="Stripped Back",
+        description="Ultra-minimal boxless HUD showing only core Speed, Power, HR, Grade & Route",
+        accent_hex="#cbd5e1",
+        minimal_visible_only=True,
+    ),
+    "virb_bar": OverlayStylePreset(
+        id="virb_bar",
+        name="VIRB Sports Strip",
+        description="Tight dark frosted telemetry tiles with crisp bottom zone underlines",
+        accent_hex="#22c55e",
+    ),
+    "aero_neon": OverlayStylePreset(
+        id="aero_neon",
+        name="Aero High-Vis",
+        description="High-contrast daylight pills with vibrant zone-coloured numerals",
+        accent_hex="#facc15",
+    ),
+}
+
+STRIPPED_BACK_GAUGES = {"speed", "power", "heart_rate", "grade", "route_map"}
+
+
 @dataclass
 class GaugeDescriptor:
     """Single customizable telemetry gauge positioned in normalized canvas coordinates."""
@@ -43,8 +91,8 @@ class GaugeDescriptor:
     kind: str
     x: float  # Normalized [0..1] top-left X
     y: float  # Normalized [0..1] top-left Y
-    width: float = 0.14  # Base normalized width at scale=1.0
-    height: float = 0.10  # Base normalized height at scale=1.0
+    width: float = 0.105  # Base normalized width at scale=1.0
+    height: float = 0.095  # Base normalized height at scale=1.0
     scale: float = 1.0
     opacity: float = 0.92
     visible: bool = True
@@ -93,8 +141,8 @@ class GaugeDescriptor:
             kind=str(data["kind"]),
             x=float(data.get("x", 0.05)),
             y=float(data.get("y", 0.05)),
-            width=float(data.get("width", 0.14)),
-            height=float(data.get("height", 0.10)),
+            width=float(data.get("width", 0.105)),
+            height=float(data.get("height", 0.095)),
             scale=float(data.get("scale", 1.0)),
             opacity=float(data.get("opacity", 0.92)),
             visible=bool(data.get("visible", True)),
@@ -105,9 +153,10 @@ class GaugeDescriptor:
 
 @dataclass
 class GaugeLayout:
-    """Complete telemetry overlay layout and athlete/unit configuration."""
+    """Complete telemetry overlay layout, visual theme, and athlete/unit configuration."""
 
     aspect_ratio: str = "16:9"  # "16:9" or "9:16"
+    theme: str = "studio_dark"  # One of OVERLAY_THEMES
     units: str = "metric"  # "metric" or "imperial"
     ftp_watts: int = 250
     max_hr: int = 190
@@ -118,6 +167,8 @@ class GaugeLayout:
     def __post_init__(self) -> None:
         if self.aspect_ratio not in ("16:9", "9:16"):
             self.aspect_ratio = "16:9"
+        if self.theme not in OVERLAY_THEMES:
+            self.theme = "studio_dark"
         if self.units not in ("metric", "imperial"):
             self.units = "metric"
         self.ftp_watts = max(50, min(1000, int(self.ftp_watts)))
@@ -141,12 +192,31 @@ class GaugeLayout:
     def default_9_16(cls) -> "GaugeLayout":
         return cls(aspect_ratio="9:16", gauges=default_gauges_9_16())
 
+    def apply_style_preset(self, preset_id: str, update_visibility: bool = True) -> None:
+        """Apply a VIRB-style visual preset, optionally streamlining visible gauges."""
+        if preset_id not in OVERLAY_THEMES:
+            raise ValueError(f"Unknown overlay theme preset: {preset_id}")
+        self.theme = preset_id
+        preset = OVERLAY_THEMES[preset_id]
+        if update_visibility:
+            if preset.minimal_visible_only:
+                for kind, desc in self.gauges.items():
+                    if kind == "custom_logo":
+                        continue
+                    desc.visible = kind in STRIPPED_BACK_GAUGES
+            else:
+                for kind, desc in self.gauges.items():
+                    if kind == "custom_logo":
+                        continue
+                    desc.visible = True
+
     def visible_gauges(self) -> List[GaugeDescriptor]:
         return [g for g in self.gauges.values() if g.visible]
 
     def to_dict(self) -> dict:
         return {
             "aspect_ratio": self.aspect_ratio,
+            "theme": self.theme,
             "units": self.units,
             "ftp_watts": self.ftp_watts,
             "max_hr": self.max_hr,
@@ -166,6 +236,7 @@ class GaugeLayout:
                 merged[kind] = GaugeDescriptor.from_dict({**gdata, "kind": kind})
         return cls(
             aspect_ratio=aspect,
+            theme=str(data.get("theme", "studio_dark")),
             units=str(data.get("units", "metric")),
             ftp_watts=int(data.get("ftp_watts", 250)),
             max_hr=int(data.get("max_hr", 190)),
@@ -188,62 +259,62 @@ class GaugeLayout:
 
 
 def default_gauges_16_9() -> Dict[str, GaugeDescriptor]:
-    """Balanced widescreen 16:9 overlay preset inspired by cycling action cams."""
+    """Sleek, compact 16:9 telemetry overlay leaving maximum screen space for ride footage."""
     return {
-        "speed": GaugeDescriptor("speed", x=0.03, y=0.77, width=0.145, height=0.17, visible=True),
-        "power": GaugeDescriptor("power", x=0.185, y=0.77, width=0.145, height=0.17, visible=True),
-        "heart_rate": GaugeDescriptor("heart_rate", x=0.34, y=0.77, width=0.125, height=0.17, visible=True),
-        "cadence": GaugeDescriptor("cadence", x=0.475, y=0.77, width=0.115, height=0.17, visible=True),
-        "grade": GaugeDescriptor("grade", x=0.60, y=0.77, width=0.11, height=0.17, visible=True),
-        "altitude": GaugeDescriptor("altitude", x=0.03, y=0.65, width=0.115, height=0.10, visible=True),
-        "distance": GaugeDescriptor("distance", x=0.155, y=0.65, width=0.12, height=0.10, visible=True),
-        "elapsed_time": GaugeDescriptor("elapsed_time", x=0.285, y=0.65, width=0.135, height=0.10, visible=True),
+        "speed": GaugeDescriptor("speed", x=0.025, y=0.845, width=0.105, height=0.112, visible=True),
+        "power": GaugeDescriptor("power", x=0.138, y=0.845, width=0.105, height=0.112, visible=True),
+        "heart_rate": GaugeDescriptor("heart_rate", x=0.251, y=0.845, width=0.092, height=0.112, visible=True),
+        "cadence": GaugeDescriptor("cadence", x=0.351, y=0.845, width=0.086, height=0.112, visible=True),
+        "grade": GaugeDescriptor("grade", x=0.445, y=0.845, width=0.082, height=0.112, visible=True),
+        "altitude": GaugeDescriptor("altitude", x=0.025, y=0.768, width=0.086, height=0.068, visible=True),
+        "distance": GaugeDescriptor("distance", x=0.119, y=0.768, width=0.090, height=0.068, visible=True),
+        "elapsed_time": GaugeDescriptor("elapsed_time", x=0.217, y=0.768, width=0.100, height=0.068, visible=True),
         "elevation_profile": GaugeDescriptor(
-            "elevation_profile", x=0.72, y=0.76, width=0.25, height=0.18, visible=True
+            "elevation_profile", x=0.775, y=0.835, width=0.200, height=0.122, visible=True
         ),
         "route_map": GaugeDescriptor(
-            "route_map", x=0.80, y=0.04, width=0.17, height=0.28, visible=True
+            "route_map", x=0.845, y=0.035, width=0.130, height=0.210, visible=True
         ),
         "custom_logo": GaugeDescriptor(
-            "custom_logo", x=0.03, y=0.04, width=0.12, height=0.10, visible=False
+            "custom_logo", x=0.025, y=0.035, width=0.095, height=0.075, visible=False
         ),
     }
 
 
 def default_gauges_9_16() -> Dict[str, GaugeDescriptor]:
-    """Vertical 9:16 preset safe for YouTube Shorts / Instagram Reels UI chrome."""
+    """Compact vertical 9:16 preset safe for YouTube Shorts / Instagram Reels UI chrome."""
     return {
         "route_map": GaugeDescriptor(
-            "route_map", x=0.64, y=0.06, width=0.31, height=0.19, visible=True
+            "route_map", x=0.69, y=0.055, width=0.26, height=0.155, visible=True
         ),
         "elapsed_time": GaugeDescriptor(
-            "elapsed_time", x=0.05, y=0.06, width=0.34, height=0.075, visible=True
+            "elapsed_time", x=0.045, y=0.055, width=0.27, height=0.055, visible=True
         ),
         "distance": GaugeDescriptor(
-            "distance", x=0.05, y=0.145, width=0.34, height=0.075, visible=True
+            "distance", x=0.045, y=0.118, width=0.27, height=0.055, visible=True
         ),
         "speed": GaugeDescriptor(
-            "speed", x=0.05, y=0.66, width=0.29, height=0.11, visible=True
+            "speed", x=0.045, y=0.725, width=0.29, height=0.082, visible=True
         ),
         "power": GaugeDescriptor(
-            "power", x=0.355, y=0.66, width=0.29, height=0.11, visible=True
+            "power", x=0.355, y=0.725, width=0.29, height=0.082, visible=True
         ),
         "heart_rate": GaugeDescriptor(
-            "heart_rate", x=0.66, y=0.66, width=0.29, height=0.11, visible=True
+            "heart_rate", x=0.665, y=0.725, width=0.29, height=0.082, visible=True
         ),
         "cadence": GaugeDescriptor(
-            "cadence", x=0.05, y=0.78, width=0.29, height=0.085, visible=True
+            "cadence", x=0.045, y=0.816, width=0.29, height=0.064, visible=True
         ),
         "grade": GaugeDescriptor(
-            "grade", x=0.355, y=0.78, width=0.29, height=0.085, visible=True
+            "grade", x=0.355, y=0.816, width=0.29, height=0.064, visible=True
         ),
         "altitude": GaugeDescriptor(
-            "altitude", x=0.66, y=0.78, width=0.29, height=0.085, visible=True
+            "altitude", x=0.665, y=0.816, width=0.29, height=0.064, visible=True
         ),
         "elevation_profile": GaugeDescriptor(
-            "elevation_profile", x=0.05, y=0.53, width=0.90, height=0.115, visible=True
+            "elevation_profile", x=0.045, y=0.625, width=0.91, height=0.088, visible=True
         ),
         "custom_logo": GaugeDescriptor(
-            "custom_logo", x=0.05, y=0.23, width=0.24, height=0.07, visible=False
+            "custom_logo", x=0.045, y=0.185, width=0.20, height=0.055, visible=False
         ),
     }

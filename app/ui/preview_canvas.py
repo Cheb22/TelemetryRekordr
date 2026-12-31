@@ -207,11 +207,13 @@ class _FitGraphicsView(QGraphicsView):
 
 
 class PreviewCanvas(QWidget):
-    """Interactive preview canvas displaying 720p video frames, grading toggle, and live gauges."""
+    """Interactive preview canvas displaying 720p video frames, grading toggle, fullscreen toggle, and live gauges."""
 
     layout_changed = Signal()
     gauge_selected = Signal(str)
     before_after_toggled = Signal(bool)
+    fullscreen_toggled = Signal(bool)
+    play_toggle_requested = Signal()
 
     def __init__(self, layout: GaugeLayout, parent=None) -> None:
         super().__init__(parent)
@@ -222,6 +224,7 @@ class PreviewCanvas(QWidget):
         self._graded_frame: Optional[QImage] = None
         self._show_before: bool = False
         self._transparent_mode: bool = False
+        self._is_fullscreen: bool = False
 
         self._canvas_w, self._canvas_h = self._dimensions_for_aspect(layout.aspect_ratio)
         self._gauge_items: Dict[str, GaugeGraphicsItem] = {}
@@ -243,16 +246,30 @@ class PreviewCanvas(QWidget):
         # Compact header bar above preview
         header = QHBoxLayout()
         header.setContentsMargins(6, 4, 6, 2)
+        header.setSpacing(6)
         self._lbl_canvas_info = QLabel("Preview  16:9  (1280×720)")
         self._lbl_canvas_info.setStyleSheet("color: #94a3b8; font-weight: 600;")
         header.addWidget(self._lbl_canvas_info)
         header.addStretch(1)
+
+        self._btn_fs_play = QPushButton("▶ Play")
+        self._btn_fs_play.setProperty("accent", "true")
+        self._btn_fs_play.setToolTip("Play / Pause (Space)")
+        self._btn_fs_play.setVisible(False)
+        self._btn_fs_play.clicked.connect(self.play_toggle_requested.emit)
+        header.addWidget(self._btn_fs_play)
 
         self._btn_before_after = QPushButton("Before / After: Graded")
         self._btn_before_after.setCheckable(True)
         self._btn_before_after.setToolTip("Toggle between original ungraded footage and live colour grading")
         self._btn_before_after.toggled.connect(self._on_before_after_toggled)
         header.addWidget(self._btn_before_after)
+
+        self._btn_fullscreen = QPushButton("⛶ Full Screen")
+        self._btn_fullscreen.setCheckable(True)
+        self._btn_fullscreen.setToolTip("Toggle full-screen preview (F11 / Esc to exit)")
+        self._btn_fullscreen.toggled.connect(self._on_fullscreen_btn_toggled)
+        header.addWidget(self._btn_fullscreen)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -261,6 +278,25 @@ class PreviewCanvas(QWidget):
         root.addWidget(self._view, 1)
 
         self.rebuild_gauges()
+
+    def _on_fullscreen_btn_toggled(self, checked: bool) -> None:
+        self._is_fullscreen = checked
+        self._btn_fullscreen.setText("✕ Exit Full Screen (Esc)" if checked else "⛶ Full Screen")
+        self._btn_fs_play.setVisible(checked)
+        self.fullscreen_toggled.emit(checked)
+
+    def set_fullscreen_state(self, active: bool) -> None:
+        """Synchronize button label without emitting duplicate toggle signals."""
+        self._is_fullscreen = active
+        self._btn_fullscreen.blockSignals(True)
+        self._btn_fullscreen.setChecked(active)
+        self._btn_fullscreen.setText("✕ Exit Full Screen (Esc)" if active else "⛶ Full Screen")
+        self._btn_fullscreen.blockSignals(False)
+        self._btn_fs_play.setVisible(active)
+        self._view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio)
+
+    def set_playing_state(self, playing: bool) -> None:
+        self._btn_fs_play.setText("⏸ Pause" if playing else "▶ Play")
 
     @staticmethod
     def _dimensions_for_aspect(aspect: str) -> Tuple[int, int]:

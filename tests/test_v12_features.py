@@ -1,0 +1,267 @@
+"""Unit and live FFmpeg integration tests for v1.2 features:
+- GoPro-like 2-pass vidstab & 1-pass deshake stabilization + Workflow tab
+- Compact default gauge sizes + 5 VIRB-like overlay presets (all-white, stripped back, etc.)
+- Full-screen toggleable preview
+- MP3 audio track import & mixing with GoPro camera audio
+"""
+
+from __future__ import annotations
+
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pytest
+
+from app.color_grader import ColorGradeSettings
+from app.exporter import ExportSettings, VideoExporter, build_ffmpeg_command
+from app.fit_parser import TelemetryPoint, TelemetrySeries
+from app.gauge_layout import OVERLAY_THEMES, STRIPPED_BACK_GAUGES, GaugeLayout
+from app.overlay_renderer import OverlayRenderer
+from app.paths import get_ffmpeg_path, has_ffmpeg
+from app.project import StudioProject
+from app.stabilizer import (
+    StabilizationSettings,
+    build_stabilize_video_filter,
+    build_vidstab_detect_command,
+    parse_stabilization_filters,
+)
+from app.timeline import AudioTrack, Timeline
+from app.ui.main_window import MainWindow
+from app.video_probe import MediaInfo, probe_audio, probe_video
+
+
+def test_compact_default_metric_sizes_and_virb_style_presets(qapp):
+    l16 = GaugeLayout.default_16_9()
+    # Compact metrics leave generous video area (much smaller than original 0.17 height)
+    assert l16.gauges["speed"].height <= 0.12
+    assert l16.gauges["power"].width <= 0.115
+    assert l16.gauges["route_map"].width <= 0.14
+    assert l16.gauges["elevation_profile"].height <= 0.13
+
+    # Stripped Back preset hides secondary clutter & keeps core ride metrics
+    l16.apply_style_preset("stripped_back", update_visibility=True)
+    assert l16.theme == "stripped_back"
+    visible_kinds = {g.kind for g in l16.visible_gauges()}
+    assert visible_kinds == STRIPPED_BACK_GAUGES
+
+    # VIRB All-White renders cleanly with transparent (boxless) card corners
+    base_ts = 1_700_000_000.0
+    series = TelemetrySeries(
+        [
+            TelemetryPoint(
+                elapsed_s=float(i),
+                timestamp=base_ts + i,
+                lat=51.5 + i * 0.0005,
+                lon=-0.1 + i * 0.0004,
+                speed_mps=10.5,
+                power_w=280.0,
+                cadence_rpm=90.0,
+                heart_rate_bpm=158.0,
+                altitude_m=100.0 + i * 2.0,
+                grade_pct=5.2,
+                distance_m=i * 50.0,
+            )
+            for i in range(10)
+        ]
+    )
+    sample = series.sample_at(5.0, smoothing="3s")
+    for theme_id in OVERLAY_THEMES:
+        l16.apply_style_preset(theme_id, update_visibility=True)
+        renderer = OverlayRenderer(layout=l16, series=series)
+        tile = renderer.render_single_gauge(l16.gauges["speed"], sample, 160, 96)
+        assert not tile.isNull()
+        # Interior background pixel (away from text & rounded corners) is transparent in boxless themes
+        bg_alpha = tile.pixelColor(145, 18).alpha()
+        if theme_id in ("virb_white", "stripped_back"):
+            assert bg_alpha == 0
+        else:
+            assert bg_alpha > 100
+
+
+def test_stabilization_presets_and_filter_building(tmp_path: Path):
+    has_vs, has_ds = parse_stabilization_filters(
+        " ... vidstabdetect V->V\n ... vidstabtransform V->V\n ... deshake V->V\n"
+    )
+    assert has_vs is True and has_ds is True
+
+    stab = StabilizationSettings()
+    stab.apply_preset("hypersmooth")
+    assert stab.enabled is True
+    assert stab.engine == "vidstab"
+    assert stab.optzoom == 2
+    assert stab.sharpen is True
+
+    trf = tmp_path / "stab_clip.trf"
+    cmd1 = build_vidstab_detect_command("ride.mp4", 5.0, 20.0, trf, stab, ffmpeg_bin="ffmpeg")
+    assert "-ss" in cmd1 and "-t" in cmd1
+    vf1 = cmd1[cmd1.index("-vf") + 1]
+    assert "vidstabdetect=" in vf1 and "shakiness=8" in vf1
+
+    flt2 = build_stabilize_video_filter(stab, trf_path=trf)
+    assert "vidstabtransform=" in flt2
+    assert "optzoom=2" in flt2
+    assert "unsharp=" in flt2
+
+    stab_fast = StabilizationSettings()
+    stab_fast.apply_preset("deshake_fast")
+    flt_fast = build_stabilize_video_filter(stab_fast)
+    assert "deshake=" in flt_fast
+
+
+def test_mp3_audio_mix_command_and_project_roundtrip(tmp_path: Path):
+    t0 = datetime(2026, 7, 1, 9, 0, 0, tzinfo=timezone.utc)
+    tl = Timeline(gopro_audio_volume=0.75)
+    tl.add_clip(
+        MediaInfo("gopro.mp4", 1920, 1080, 30.0, 30.0, True, "h264", "aac", creation_time=t0)
+    )
+    tl.audio_track = AudioTrack(
+        source_path="soundtrack.mp3",
+        duration=120.0,
+        enabled=True,
+        start_offset_s=2.0,
+        trim_in_s=10.0,
+        volume=0.40,
+        loop=True,
+        fade_in_s=1.5,
+        fade_out_s=2.0,
+    )
+
+    exp = ExportSettings(output_path="out.mp4", preset_id="youtube_1080p30", encoder_name="libx264")
+    cmd, _, _, _ = build_ffmpeg_command(tl, ColorGradeSettings(wind_noise_reduction=True), exp, has_overlay=False, ffmpeg_bin="ffmpeg")
+    assert "-stream_loop" in cmd and "-1" in cmd
+    assert "soundtrack.mp3" in cmd
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "highpass=f=120,afftdn,volume=0.750" in fc
+    assert "atrim=start=10.0000" in fc
+    assert "afade=t=in:st=0:d=1.500" in fc
+    assert "afade=t=out:" in fc
+    assert "volume=0.400" in fc
+    assert "adelay=2000|2000" in fc
+    assert "amix=inputs=2:duration=first:dropout_transition=2:normalize=0,alimiter=limit=0.95" in fc
+
+    # Round-trip project with stabilization, theme, and audio track
+    proj = StudioProject(timeline=tl)
+    proj.stabilization.apply_preset("boost")
+    proj.layout_16_9.apply_style_preset("virb_white")
+    saved = proj.save(tmp_path / "v12.tstudio")
+    loaded = StudioProject.load(saved)
+    assert loaded.stabilization.enabled is True
+    assert loaded.stabilization.preset == "boost"
+    assert loaded.layout_16_9.theme == "virb_white"
+    assert loaded.timeline.gopro_audio_volume == pytest.approx(0.75)
+    assert loaded.timeline.audio_track is not None
+    assert loaded.timeline.audio_track.source_path == "soundtrack.mp3"
+    assert loaded.timeline.audio_track.volume == pytest.approx(0.40)
+
+
+def test_fullscreen_preview_toggle(qapp):
+    win = MainWindow()
+    win.show()
+    qapp.processEvents()
+
+    assert win._is_preview_fullscreen is False
+    assert win.timeline_widget.isVisible()
+    assert win.inspector.isVisible()
+
+    # Toggle full screen ON
+    win.set_preview_fullscreen(True)
+    qapp.processEvents()
+    assert win._is_preview_fullscreen is True
+    assert not win.timeline_widget.isVisible()
+    assert not win.inspector.isVisible()
+    assert win.preview_canvas._is_fullscreen is True
+
+    # Escape exits full screen cleanly and restores workspace panels
+    win._on_escape_pressed()
+    qapp.processEvents()
+    assert win._is_preview_fullscreen is False
+    assert win.timeline_widget.isVisible()
+    assert win.inspector.isVisible()
+    assert win.preview_canvas._is_fullscreen is False
+
+    win.close()
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg required for live stabilization + MP3 mix test")
+def test_live_2pass_stabilization_and_mp3_mix_export(qapp, tmp_path: Path):
+    ffmpeg = get_ffmpeg_path()
+
+    # 1. Generate synthetic 1.5s GoPro clip with audio
+    src_mp4 = tmp_path / "gopro_shaky.mp4"
+    r1 = subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=330:duration=1.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(src_mp4),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r1.returncode == 0, r1.stderr
+
+    # 2. Generate synthetic 2.0s MP3 music track
+    music_mp3 = tmp_path / "music.mp3"
+    r2 = subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "sine=frequency=523:duration=2.0",
+            "-c:a", "libmp3lame", "-b:a", "128k",
+            str(music_mp3),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r2.returncode == 0, r2.stderr
+
+    # Verify probe_audio reads MP3 cleanly
+    aud_info = probe_audio(music_mp3)
+    assert aud_info.duration >= 1.8
+
+    tl = Timeline(gopro_audio_volume=0.80)
+    tl.add_clip(probe_video(src_mp4))
+    tl.audio_track = AudioTrack(
+        source_path=str(music_mp3),
+        duration=aud_info.duration,
+        enabled=True,
+        volume=0.45,
+        loop=True,
+        fade_in_s=0.3,
+        fade_out_s=0.4,
+    )
+
+    stab = StabilizationSettings()
+    stab.apply_preset("hypersmooth")
+
+    layout = GaugeLayout.default_16_9()
+    layout.apply_style_preset("virb_white")
+
+    out_mp4 = tmp_path / "stabilized_mixed.mp4"
+    settings = ExportSettings(
+        output_path=str(out_mp4),
+        preset_id="youtube_1080p30",
+        encoder_name="libx264",
+        overlay_fps=10,
+        use_hwaccel=False,
+        custom_width=320,
+        custom_height=180,
+        custom_fps=24,
+    )
+
+    exporter = VideoExporter(
+        timeline=tl,
+        layout=layout,
+        color_settings=ColorGradeSettings(),
+        export_settings=settings,
+        series=None,
+        stabilization=stab,
+    )
+    prog_events = []
+    res = exporter.run(progress_cb=prog_events.append)
+    assert res.success is True, f"Export failed: {res.error_message}\n{res.stderr_tail}"
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+    assert any("Pass 2/2" in p.status_text or p.fraction == 1.0 for p in prog_events)
+
+    out_info = probe_video(out_mp4)
+    assert out_info.width == 320 and out_info.height == 180
+    assert out_info.has_audio is True

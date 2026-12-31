@@ -11,9 +11,10 @@ from app import APP_VERSION
 from app.color_grader import ColorGradeSettings
 from app.exporter import ExportSettings
 from app.gauge_layout import GaugeLayout
+from app.stabilizer import StabilizationSettings
 from app.timeline import Timeline
 
-PROJECT_SCHEMA_VERSION = 1
+PROJECT_SCHEMA_VERSION = 2
 
 
 @dataclass
@@ -23,6 +24,7 @@ class StudioProject:
     timeline: Timeline = field(default_factory=Timeline)
     fit_path: Optional[str] = None
     color_settings: ColorGradeSettings = field(default_factory=ColorGradeSettings)
+    stabilization: StabilizationSettings = field(default_factory=StabilizationSettings)
     layout_16_9: GaugeLayout = field(default_factory=GaugeLayout.default_16_9)
     layout_9_16: GaugeLayout = field(default_factory=GaugeLayout.default_9_16)
     active_aspect: str = "16:9"
@@ -35,9 +37,10 @@ class StudioProject:
         return self.layout_9_16 if self.active_aspect == "9:16" else self.layout_16_9
 
     def sync_shared_layout_settings(self) -> None:
-        """Keep athlete zones, units, smoothing, and privacy radius synchronized across aspect layouts."""
+        """Keep theme, athlete zones, units, smoothing, and privacy radius synced across aspect layouts."""
         src = self.active_layout
         other = self.layout_16_9 if self.active_aspect == "9:16" else self.layout_9_16
+        other.theme = src.theme
         other.units = src.units
         other.ftp_watts = src.ftp_watts
         other.max_hr = src.max_hr
@@ -52,6 +55,7 @@ class StudioProject:
             "fit_path": self.fit_path,
             "timeline": self.timeline.to_dict(),
             "color_settings": self.color_settings.to_dict(),
+            "stabilization": self.stabilization.to_dict(),
             "layout_16_9": self.layout_16_9.to_dict(),
             "layout_9_16": self.layout_9_16.to_dict(),
             "export_settings": self.export_settings.to_dict(),
@@ -80,6 +84,7 @@ class StudioProject:
             timeline=Timeline.from_dict(data.get("timeline") or {}),
             fit_path=data.get("fit_path") or None,
             color_settings=ColorGradeSettings.from_dict(data.get("color_settings") or {}),
+            stabilization=StabilizationSettings.from_dict(data.get("stabilization") or {}),
             layout_16_9=layout_16_9,
             layout_9_16=layout_9_16,
             active_aspect=aspect,

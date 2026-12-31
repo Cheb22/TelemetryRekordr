@@ -345,6 +345,20 @@ class OverlayRenderer:
         painter.end()
         return image
 
+    @staticmethod
+    def _draw_shadow_text(
+        painter: QPainter,
+        rect: QRectF,
+        flags: int,
+        text: str,
+        color: QColor,
+        shadow_alpha: int = 190,
+    ) -> None:
+        painter.setPen(QColor(0, 0, 0, shadow_alpha))
+        painter.drawText(rect.translated(1.5, 1.8), flags, text)
+        painter.setPen(color)
+        painter.drawText(rect, flags, text)
+
     def _draw_card_bg(
         self,
         painter: QPainter,
@@ -352,23 +366,45 @@ class OverlayRenderer:
         accent_hex: str = "#00b4d8",
         draw_accent_bar: bool = True,
     ) -> None:
+        theme = self.layout.theme
+        if theme in ("virb_white", "stripped_back"):
+            # Boxless VIRB look: zero card background directly over transparent video
+            return
+
         radius = min(rect.width(), rect.height()) * 0.14
-        radius = max(6.0, min(18.0, radius))
+        radius = max(5.0, min(14.0, radius))
         inner = rect.adjusted(1.0, 1.0, -1.0, -1.0)
-
         path = QPainterPath()
-        path.addRoundedRect(inner, radius, radius)
 
+        if theme == "virb_bar":
+            path.addRoundedRect(inner, 4.0, 4.0)
+            painter.fillPath(path, QColor(10, 12, 16, 175))
+            if draw_accent_bar:
+                bar_h = max(2.5, rect.height() * 0.045)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(accent_hex))
+                painter.drawRect(QRectF(inner.left(), inner.bottom() - bar_h, inner.width(), bar_h))
+            return
+
+        if theme == "aero_neon":
+            path.addRoundedRect(inner, radius, radius)
+            painter.fillPath(path, QColor(6, 10, 16, 210))
+            painter.setPen(QPen(QColor(accent_hex), 1.5))
+            painter.drawPath(path)
+            return
+
+        # Default: studio_dark (compact dark glass card)
+        path.addRoundedRect(inner, radius, radius)
         grad = QLinearGradient(inner.topLeft(), inner.bottomLeft())
-        grad.setColorAt(0.0, QColor(18, 22, 30, 200))
-        grad.setColorAt(1.0, QColor(10, 13, 18, 220))
+        grad.setColorAt(0.0, QColor(18, 22, 30, 195))
+        grad.setColorAt(1.0, QColor(10, 13, 18, 215))
         painter.fillPath(path, grad)
 
-        painter.setPen(QPen(QColor(255, 255, 255, 38), 1.2))
+        painter.setPen(QPen(QColor(255, 255, 255, 34), 1.0))
         painter.drawPath(path)
 
         if draw_accent_bar:
-            bar_h = max(3.0, rect.height() * 0.055)
+            bar_h = max(2.5, rect.height() * 0.05)
             bar_rect = QRectF(
                 inner.left() + radius * 0.6,
                 inner.top() + 2.0,
@@ -390,63 +426,95 @@ class OverlayRenderer:
         badge_text: Optional[str] = None,
         progress_ratio: Optional[float] = None,
     ) -> None:
+        theme = self.layout.theme
+        boxless = theme in ("virb_white", "stripped_back")
+        is_white = theme == "virb_white"
+        is_stripped = theme == "stripped_back"
+        is_aero = theme == "aero_neon"
+
         self._draw_card_bg(painter, rect, accent_hex=accent_hex)
 
-        pad_x = max(8.0, rect.width() * 0.08)
-        pad_y = max(6.0, rect.height() * 0.10)
+        pad_x = max(5.0, rect.width() * 0.07)
+        pad_y = max(4.0, rect.height() * 0.08)
 
         # Title row
-        title_font = QFont("Segoe UI", max(7, int(rect.height() * 0.14)))
+        title_font = QFont("Segoe UI", max(6, int(rect.height() * 0.145)))
         title_font.setBold(True)
         painter.setFont(title_font)
-        painter.setPen(QColor(186, 198, 214, 225))
         title_rect = QRectF(
             rect.left() + pad_x,
-            rect.top() + pad_y * 1.1,
+            rect.top() + pad_y,
             rect.width() - pad_x * 2,
             rect.height() * 0.24,
         )
-        painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, title.upper())
+        title_color = QColor(255, 255, 255, 235) if is_white else (
+            QColor(226, 232, 240, 210) if is_stripped else QColor(186, 198, 214, 225)
+        )
+        if boxless:
+            self._draw_shadow_text(painter, title_rect, Qt.AlignLeft | Qt.AlignVCenter, title.upper(), title_color)
+        else:
+            painter.setPen(title_color)
+            painter.drawText(title_rect, Qt.AlignLeft | Qt.AlignVCenter, title.upper())
 
-        if badge_text:
-            badge_font = QFont("Segoe UI", max(6, int(rect.height() * 0.12)))
+        if badge_text and not is_stripped:
+            badge_font = QFont("Segoe UI", max(6, int(rect.height() * 0.13)))
             badge_font.setBold(True)
             painter.setFont(badge_font)
-            painter.setPen(QColor(accent_hex))
-            painter.drawText(title_rect, Qt.AlignRight | Qt.AlignVCenter, badge_text)
+            b_col = QColor(255, 255, 255, 230) if is_white else QColor(accent_hex)
+            if boxless:
+                self._draw_shadow_text(painter, title_rect, Qt.AlignRight | Qt.AlignVCenter, badge_text, b_col)
+            else:
+                painter.setPen(b_col)
+                painter.drawText(title_rect, Qt.AlignRight | Qt.AlignVCenter, badge_text)
 
         # Main value
-        val_size = max(11, int(min(rect.height() * 0.40, rect.width() * 0.24)))
+        val_size = max(10, int(min(rect.height() * 0.44, rect.width() * 0.26)))
         val_font = QFont("Segoe UI", val_size)
         val_font.setBold(True)
         painter.setFont(val_font)
-        painter.setPen(QColor(248, 250, 252, 255))
         val_rect = QRectF(
             rect.left() + pad_x,
-            rect.top() + rect.height() * 0.30,
+            rect.top() + rect.height() * 0.28,
             rect.width() - pad_x * 2,
-            rect.height() * 0.48,
+            rect.height() * 0.50,
         )
-        painter.drawText(val_rect, Qt.AlignLeft | Qt.AlignVCenter, value_text)
+        val_color = QColor(accent_hex) if is_aero else QColor(255, 255, 255, 255)
+        if boxless:
+            self._draw_shadow_text(painter, val_rect, Qt.AlignLeft | Qt.AlignVCenter, value_text, val_color, shadow_alpha=215)
+        else:
+            painter.setPen(val_color)
+            painter.drawText(val_rect, Qt.AlignLeft | Qt.AlignVCenter, value_text)
 
         # Unit label
         if unit_text:
-            unit_font = QFont("Segoe UI", max(7, int(rect.height() * 0.15)))
+            unit_font = QFont("Segoe UI", max(6, int(rect.height() * 0.15)))
             unit_font.setBold(True)
             painter.setFont(unit_font)
-            painter.setPen(QColor(accent_hex))
             unit_rect = QRectF(
                 rect.left() + pad_x,
-                rect.top() + rect.height() * 0.62,
+                rect.top() + rect.height() * 0.60,
                 rect.width() - pad_x * 2,
-                rect.height() * 0.24,
+                rect.height() * 0.25,
             )
-            painter.drawText(unit_rect, Qt.AlignRight | Qt.AlignVCenter, unit_text)
+            u_col = QColor(255, 255, 255, 225) if is_white else (
+                QColor(203, 213, 225, 215) if is_stripped else QColor(accent_hex)
+            )
+            if boxless:
+                self._draw_shadow_text(painter, unit_rect, Qt.AlignRight | Qt.AlignVCenter, unit_text, u_col)
+            else:
+                painter.setPen(u_col)
+                painter.drawText(unit_rect, Qt.AlignRight | Qt.AlignVCenter, unit_text)
 
-        # Optional zone intensity bar along bottom
-        if progress_ratio is not None:
-            bar_y = rect.bottom() - max(7.0, rect.height() * 0.11)
-            bar_h = max(3.5, rect.height() * 0.055)
+        # Subtle thin white baseline rule for VIRB All-White; zone bar for dark cards; none for Stripped Back
+        if is_white:
+            line_y = rect.bottom() - max(3.0, rect.height() * 0.06)
+            painter.setPen(QPen(QColor(0, 0, 0, 120), 2.2))
+            painter.drawLine(QPointF(rect.left() + pad_x, line_y + 1), QPointF(rect.right() - pad_x, line_y + 1))
+            painter.setPen(QPen(QColor(255, 255, 255, 195), 1.6))
+            painter.drawLine(QPointF(rect.left() + pad_x, line_y), QPointF(rect.right() - pad_x, line_y))
+        elif progress_ratio is not None and not is_stripped and theme != "virb_bar":
+            bar_y = rect.bottom() - max(6.0, rect.height() * 0.10)
+            bar_h = max(3.0, rect.height() * 0.05)
             full_w = rect.width() - pad_x * 2
             painter.setPen(Qt.NoPen)
             painter.setBrush(QColor(255, 255, 255, 32))
@@ -549,29 +617,35 @@ class OverlayRenderer:
         rect: QRectF,
         sample: Optional[TelemetrySample],
     ) -> None:
-        self._draw_card_bg(painter, rect, accent_hex="#38bdf8")
-        pad = max(10.0, min(rect.width(), rect.height()) * 0.10)
-        title_h = max(14.0, rect.height() * 0.13)
+        theme = self.layout.theme
+        boxless = theme in ("virb_white", "stripped_back")
+        is_white = theme == "virb_white"
 
-        title_font = QFont("Segoe UI", max(7, int(rect.height() * 0.08)))
-        title_font.setBold(True)
-        painter.setFont(title_font)
-        painter.setPen(QColor(186, 198, 214, 225))
-        painter.drawText(
-            QRectF(rect.left() + pad, rect.top() + 6.0, rect.width() - pad * 2, title_h),
-            Qt.AlignLeft | Qt.AlignVCenter,
-            "ROUTE" + (" (PRIVACY)" if self.layout.privacy_radius_m > 0 else ""),
-        )
+        self._draw_card_bg(painter, rect, accent_hex="#38bdf8")
+        pad = max(8.0, min(rect.width(), rect.height()) * 0.09)
+        title_h = 0.0 if theme == "stripped_back" else max(12.0, rect.height() * 0.12)
+
+        if title_h > 0:
+            title_font = QFont("Segoe UI", max(6, int(rect.height() * 0.075)))
+            title_font.setBold(True)
+            painter.setFont(title_font)
+            label = "ROUTE" + (" (PRIVACY)" if self.layout.privacy_radius_m > 0 else "")
+            t_rect = QRectF(rect.left() + pad, rect.top() + 5.0, rect.width() - pad * 2, title_h)
+            if boxless:
+                self._draw_shadow_text(painter, t_rect, Qt.AlignLeft | Qt.AlignVCenter, label, QColor(255, 255, 255, 235))
+            else:
+                painter.setPen(QColor(186, 198, 214, 225))
+                painter.drawText(t_rect, Qt.AlignLeft | Qt.AlignVCenter, label)
 
         plot = QRectF(
             rect.left() + pad,
-            rect.top() + title_h + 6.0,
+            rect.top() + title_h + 5.0,
             max(10.0, rect.width() - pad * 2),
-            max(10.0, rect.height() - title_h - pad - 6.0),
+            max(10.0, rect.height() - title_h - pad - 5.0),
         )
 
         if not self._proj_track or self._proj_meta is None:
-            painter.setPen(QColor(148, 163, 184, 180))
+            painter.setPen(QColor(226, 232, 240, 190) if boxless else QColor(148, 163, 184, 180))
             painter.drawText(plot, Qt.AlignCenter, "No GPS Track")
             return
 
@@ -590,9 +664,19 @@ class OverlayRenderer:
             else:
                 route_path.lineTo(px, py)
 
-        line_w = max(2.0, min(plot.width(), plot.height()) * 0.022)
+        line_w = max(2.0, min(plot.width(), plot.height()) * 0.024)
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor(148, 163, 184, 175), line_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        if boxless:
+            # Drop shadow behind crisp white VIRB route outline
+            painter.save()
+            painter.translate(1.5, 1.5)
+            painter.setPen(QPen(QColor(0, 0, 0, 165), line_w + 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.drawPath(route_path)
+            painter.restore()
+            painter.setPen(QPen(QColor(255, 255, 255, 230), line_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        else:
+            stroke = QColor("#38bdf8") if theme == "aero_neon" else QColor(148, 163, 184, 185)
+            painter.setPen(QPen(stroke, line_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.drawPath(route_path)
 
         # Draw glowing live position marker if outside privacy zone
@@ -604,13 +688,18 @@ class OverlayRenderer:
                 if -0.05 <= nx <= 1.05 and -0.05 <= ny <= 1.05:
                     cx = plot.left() + max(0.0, min(1.0, nx)) * plot.width()
                     cy = plot.top() + max(0.0, min(1.0, ny)) * plot.height()
-                    r = max(4.5, line_w * 2.2)
-                    painter.setPen(Qt.NoPen)
-                    painter.setBrush(QColor(0, 180, 216, 90))
-                    painter.drawEllipse(QPointF(cx, cy), r * 1.8, r * 1.8)
-                    painter.setBrush(QColor("#00e5ff"))
-                    painter.setPen(QPen(QColor(255, 255, 255, 240), 1.5))
-                    painter.drawEllipse(QPointF(cx, cy), r, r)
+                    r = max(4.2, line_w * 2.1)
+                    if is_white:
+                        painter.setPen(QPen(QColor(0, 0, 0, 210), 1.8))
+                        painter.setBrush(QColor(255, 255, 255, 255))
+                        painter.drawEllipse(QPointF(cx, cy), r, r)
+                    else:
+                        painter.setPen(Qt.NoPen)
+                        painter.setBrush(QColor(0, 180, 216, 95))
+                        painter.drawEllipse(QPointF(cx, cy), r * 1.8, r * 1.8)
+                        painter.setBrush(QColor("#00e5ff"))
+                        painter.setPen(QPen(QColor(255, 255, 255, 240), 1.5))
+                        painter.drawEllipse(QPointF(cx, cy), r, r)
 
     def _draw_elevation_profile(
         self,
@@ -618,14 +707,17 @@ class OverlayRenderer:
         rect: QRectF,
         sample: Optional[TelemetrySample],
     ) -> None:
-        self._draw_card_bg(painter, rect, accent_hex="#34d399")
-        pad = max(10.0, rect.width() * 0.04)
-        title_h = max(14.0, rect.height() * 0.20)
+        theme = self.layout.theme
+        boxless = theme in ("virb_white", "stripped_back")
+        is_white = theme == "virb_white"
 
-        title_font = QFont("Segoe UI", max(7, int(rect.height() * 0.11)))
+        self._draw_card_bg(painter, rect, accent_hex="#34d399")
+        pad = max(8.0, rect.width() * 0.04)
+        title_h = max(12.0, rect.height() * 0.20)
+
+        title_font = QFont("Segoe UI", max(6, int(rect.height() * 0.11)))
         title_font.setBold(True)
         painter.setFont(title_font)
-        painter.setPen(QColor(186, 198, 214, 225))
 
         imperial = self.layout.units == "imperial"
         header_right = ""
@@ -635,21 +727,27 @@ class OverlayRenderer:
             grade_str = f"  {sample.grade_pct:+.1f}%" if sample.grade_pct is not None else ""
             header_right = f"{alt_val:.0f}{unit}{grade_str}"
 
-        header_rect = QRectF(rect.left() + pad, rect.top() + 5.0, rect.width() - pad * 2, title_h)
-        painter.drawText(header_rect, Qt.AlignLeft | Qt.AlignVCenter, "ELEVATION")
-        if header_right:
-            painter.setPen(QColor("#34d399"))
-            painter.drawText(header_rect, Qt.AlignRight | Qt.AlignVCenter, header_right)
+        header_rect = QRectF(rect.left() + pad, rect.top() + 4.0, rect.width() - pad * 2, title_h)
+        if boxless:
+            self._draw_shadow_text(painter, header_rect, Qt.AlignLeft | Qt.AlignVCenter, "ELEVATION", QColor(255, 255, 255, 230))
+            if header_right:
+                self._draw_shadow_text(painter, header_rect, Qt.AlignRight | Qt.AlignVCenter, header_right, QColor(255, 255, 255, 245))
+        else:
+            painter.setPen(QColor(186, 198, 214, 225))
+            painter.drawText(header_rect, Qt.AlignLeft | Qt.AlignVCenter, "ELEVATION")
+            if header_right:
+                painter.setPen(QColor("#34d399"))
+                painter.drawText(header_rect, Qt.AlignRight | Qt.AlignVCenter, header_right)
 
         plot = QRectF(
             rect.left() + pad,
-            rect.top() + title_h + 6.0,
+            rect.top() + title_h + 5.0,
             max(10.0, rect.width() - pad * 2),
             max(10.0, rect.height() - title_h - pad - 4.0),
         )
 
         if len(self._elev_profile) < 2:
-            painter.setPen(QColor(148, 163, 184, 180))
+            painter.setPen(QColor(226, 232, 240, 185) if boxless else QColor(148, 163, 184, 180))
             painter.drawText(plot, Qt.AlignCenter, "No Elevation Data")
             return
 
@@ -679,26 +777,32 @@ class OverlayRenderer:
         fill_path.closeSubpath()
 
         fill_grad = QLinearGradient(plot.topLeft(), plot.bottomLeft())
-        fill_grad.setColorAt(0.0, QColor(52, 211, 153, 120))
-        fill_grad.setColorAt(1.0, QColor(52, 211, 153, 12))
-        painter.fillPath(fill_path, fill_grad)
+        if boxless:
+            fill_grad.setColorAt(0.0, QColor(255, 255, 255, 75))
+            fill_grad.setColorAt(1.0, QColor(255, 255, 255, 8))
+            stroke_col = QColor(255, 255, 255, 235)
+        else:
+            fill_grad.setColorAt(0.0, QColor(52, 211, 153, 120))
+            fill_grad.setColorAt(1.0, QColor(52, 211, 153, 12))
+            stroke_col = QColor("#34d399")
 
+        painter.fillPath(fill_path, fill_grad)
         painter.setBrush(Qt.NoBrush)
-        painter.setPen(QPen(QColor("#34d399"), max(1.8, rect.height() * 0.018)))
+        painter.setPen(QPen(stroke_col, max(1.8, rect.height() * 0.02)))
         painter.drawPath(line_path)
 
         # Current climb cursor
         if sample and sample.distance_m is not None:
             nx = max(0.0, min(1.0, (sample.distance_m - d_min) / d_span))
             cx = plot.left() + nx * plot.width()
-            painter.setPen(QPen(QColor(255, 255, 255, 160), 1.2, Qt.DashLine))
+            painter.setPen(QPen(QColor(255, 255, 255, 175), 1.2, Qt.DashLine))
             painter.drawLine(QPointF(cx, plot.top()), QPointF(cx, plot.bottom()))
 
             if sample.altitude_m is not None:
                 ny = max(0.0, min(1.0, (sample.altitude_m - a_min) / a_span))
                 cy = plot.bottom() - ny * plot.height()
-                r = max(4.0, rect.height() * 0.04)
-                painter.setBrush(QColor("#facc15"))
+                r = max(3.8, rect.height() * 0.042)
+                painter.setBrush(QColor("#ffffff") if is_white else QColor("#facc15"))
                 painter.setPen(QPen(QColor(15, 23, 42, 230), 1.5))
                 painter.drawEllipse(QPointF(cx, cy), r, r)
 

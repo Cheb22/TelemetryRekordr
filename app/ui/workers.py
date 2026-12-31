@@ -19,6 +19,13 @@ from app.exporter import ExportProgress, ExportResult, ExportSettings, VideoExpo
 from app.fit_parser import TelemetrySeries
 from app.gauge_layout import GaugeLayout
 from app.paths import get_ffmpeg_path, get_thumbnail_cache_dir
+from app.stabilizer import (
+    StabilizationSettings,
+    analyze_clip_stabilization,
+    build_stabilize_video_filter,
+    get_trf_cache_path,
+    probe_stabilization_support,
+)
 from app.timeline import PipClip, Timeline, TransitionBlend
 from app.video_probe import EncoderProfile, probe_available_encoders
 
@@ -156,11 +163,12 @@ def build_preview_stream_command(
     height: int,
     fps: int = 24,
     ffmpeg_bin: Optional[str] = None,
+    stabilization: Optional[StabilizationSettings] = None,
 ) -> Tuple[List[str], int, int, float]:
     """Build a fast instant-seek FFmpeg streaming preview command from `start_time_s`.
 
     Uses `-ss` before `-i` on each clip so playback starts immediately even on large 4K GoPro files,
-    while preserving trims, per-clip speeds, real `xfade` transitions, and optional PiP.
+    while preserving trims, per-clip speeds, real `xfade` transitions, optional stabilization, and PiP.
 
     Returns (cmd, stream_w, stream_h, remaining_duration_s).
     """
@@ -179,6 +187,8 @@ def build_preview_stream_command(
     active = [seg for seg in segs if seg.timeline_end > start_t + 0.02]
     if not active:
         active = [segs[-1]]
+
+    stab = stabilization if (stabilization is not None and stabilization.enabled) else None
 
     cmd: List[str] = [
         ffmpeg_bin or get_ffmpeg_path(),
@@ -202,15 +212,30 @@ def build_preview_stream_command(
         # Fast keyframe seek before -i + read only the needed span
         cmd.extend(["-ss", f"{src_start:.4f}", "-t", f"{src_dur:.4f}", "-i", clip.source_path])
 
-        v_chain = [
-            f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
-            f"scale={w}:{h}:force_original_aspect_ratio=increase",
-            f"crop={w}:{h}",
-            "setsar=1",
-            f"fps={target_fps}",
-            "settb=AVTB",
-            "format=yuv420p",
-        ]
+        v_chain: List[str] = []
+        if stab is not None:
+            # Use exact cached 2-pass vidstab transform when starting at clip start, otherwise 1-pass deshake preview
+            trf = get_trf_cache_path(clip.source_path, clip.in_point, clip.out_point, stab)
+            if stab.engine == "vidstab" and skip_out <= 0.05 and trf.is_file() and trf.stat().st_size > 64:
+                flt = build_stabilize_video_filter(stab, trf_path=trf)
+            else:
+                preview_stab = StabilizationSettings.from_dict(stab.to_dict())
+                preview_stab.engine = "deshake"
+                flt = build_stabilize_video_filter(preview_stab, trf_path=None)
+            if flt:
+                v_chain.append(flt)
+
+        v_chain.extend(
+            [
+                f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
+                f"scale={w}:{h}:force_original_aspect_ratio=increase",
+                f"crop={w}:{h}",
+                "setsar=1",
+                f"fps={target_fps}",
+                "settb=AVTB",
+                "format=yuv420p",
+            ]
+        )
         filter_parts.append(f"[{idx}:v]{','.join(v_chain)}[v{idx}]")
 
     next_input_idx = len(active)
@@ -416,11 +441,17 @@ class PreviewStreamThread(QThread):
         color_settings: ColorGradeSettings,
         fps: int = 24,
         ffmpeg_bin: Optional[str] = None,
+        stabilization: Optional[StabilizationSettings] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._timeline = Timeline.from_dict(timeline.to_dict())
         self._start_time_s = float(start_time_s)
+        self._stabilization = (
+            StabilizationSettings.from_dict(stabilization.to_dict())
+            if stabilization is not None
+            else None
+        )
         # Keep streaming preview crisp yet fast enough for smooth 4K GoPro playback
         scale_cap = 640 if preview_w >= preview_h else 360
         if preview_w > scale_cap:
@@ -478,6 +509,7 @@ class PreviewStreamThread(QThread):
                 height=self._stream_h,
                 fps=self._fps,
                 ffmpeg_bin=self._ffmpeg_bin,
+                stabilization=self._stabilization,
             )
         except Exception as exc:
             self.playback_error.emit(str(exc))
@@ -637,6 +669,74 @@ class EncoderProbeThread(QThread):
         self.encoders_ready.emit(profiles)
 
 
+class StabilizeAnalyzeThread(QThread):
+    """Runs Pass 1 vidstab motion analysis for all timeline clips off the UI thread."""
+
+    progress_changed = Signal(float, str)  # (fraction 0..1, status_text)
+    analysis_finished = Signal(bool, str)  # (success, message)
+
+    def __init__(
+        self,
+        timeline: Timeline,
+        stabilization: StabilizationSettings,
+        ffmpeg_bin: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._timeline = Timeline.from_dict(timeline.to_dict())
+        self._settings = StabilizationSettings.from_dict(stabilization.to_dict())
+        self._ffmpeg_bin = ffmpeg_bin or get_ffmpeg_path()
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        has_vidstab, _ = probe_stabilization_support(self._ffmpeg_bin)
+        if not has_vidstab:
+            self.analysis_finished.emit(
+                False,
+                "FFmpeg build does not include vidstab; 1-pass Deshake will be used automatically.",
+            )
+            return
+
+        segs = self._timeline.segments()
+        if not segs:
+            self.analysis_finished.emit(False, "Import at least one video clip first.")
+            return
+
+        n = len(segs)
+        for idx, seg in enumerate(segs):
+            if self._cancel.is_set():
+                self.analysis_finished.emit(False, "Analysis cancelled.")
+                return
+            clip = seg.clip
+            assert clip.out_point is not None
+
+            def _cb(frac: float, i: int = idx) -> None:
+                overall = (i + frac) / float(n)
+                self.progress_changed.emit(
+                    overall, f"Analyzing clip {i + 1}/{n} ({frac * 100:.0f}%)…"
+                )
+
+            try:
+                analyze_clip_stabilization(
+                    source_path=clip.source_path,
+                    in_point=clip.in_point,
+                    out_point=clip.out_point,
+                    settings=self._settings,
+                    ffmpeg_bin=self._ffmpeg_bin,
+                    progress_cb=_cb,
+                    cancel_check=self._cancel.is_set,
+                )
+            except Exception as exc:
+                self.analysis_finished.emit(False, str(exc))
+                return
+
+        self.progress_changed.emit(1.0, f"All {n} clip(s) analyzed & cached!")
+        self.analysis_finished.emit(True, f"Stabilization ready for {n} clip(s).")
+
+
 class ExportThread(QThread):
     """Runs VideoExporter off the UI thread and relays progress & completion signals."""
 
@@ -650,6 +750,7 @@ class ExportThread(QThread):
         color_settings: ColorGradeSettings,
         export_settings: ExportSettings,
         series: Optional[TelemetrySeries] = None,
+        stabilization: Optional[StabilizationSettings] = None,
     ) -> None:
         super().__init__()
         # Snapshot serializable configs so UI edits cannot mutate mid-export state
@@ -659,6 +760,11 @@ class ExportThread(QThread):
             color_settings=ColorGradeSettings.from_dict(color_settings.to_dict()),
             export_settings=ExportSettings.from_dict(export_settings.to_dict()),
             series=series,
+            stabilization=(
+                StabilizationSettings.from_dict(stabilization.to_dict())
+                if stabilization is not None
+                else None
+            ),
         )
 
     def cancel(self) -> None:
