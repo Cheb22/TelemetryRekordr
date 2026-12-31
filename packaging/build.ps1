@@ -1,13 +1,13 @@
 <#
 .SYNOPSIS
-    Builds a distributable Windows --onedir bundle (and optional installer/ZIP) of TelemetryStudio.
+    Builds a distributable Windows --onedir bundle (and optional installer/ZIP) of CadenceCut.
 
 .DESCRIPTION
     Automatically downloads Windows FFmpeg essentials (ffmpeg.exe + ffprobe.exe) into `bin/`
     if not already present (pass -SkipFFmpegDownload to opt out), installs Python dependencies,
     runs PyInstaller (--onedir --windowed), and optionally builds:
-      - dist\TelemetryStudio-Windows-Portable.zip  (-CreateZip)
-      - dist\installer\TelemetryStudioSetup.exe    (-BuildInstaller)
+      - dist\CadenceCut-Windows-Portable.zip  (-CreateZip)
+      - dist\installer\CadenceCutSetup.exe    (-BuildInstaller)
 #>
 
 [CmdletBinding()]
@@ -24,7 +24,7 @@ $ProgressPreference = "SilentlyContinue"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $RepoRoot
 
-Write-Host "=== TelemetryStudio Windows Build ===" -ForegroundColor Cyan
+Write-Host "=== CadenceCut Windows Build ===" -ForegroundColor Cyan
 
 # Ensure bin/ffmpeg.exe and bin/ffprobe.exe are present
 $BinDir     = Join-Path $RepoRoot "bin"
@@ -143,9 +143,9 @@ if (-not $SkipVenv) {
 Write-Host "Running PyInstaller (--onedir --windowed)..." -ForegroundColor Cyan
 & $PythonExe -m PyInstaller --clean --noconfirm (Join-Path $RepoRoot "packaging\build_windows.spec")
 
-$DistDir = Join-Path $RepoRoot "dist\TelemetryStudio"
-if (-not (Test-Path (Join-Path $DistDir "TelemetryStudio.exe"))) {
-    throw "Build failed: TelemetryStudio.exe not found in $DistDir"
+$DistDir = Join-Path $RepoRoot "dist\CadenceCut"
+if (-not (Test-Path (Join-Path $DistDir "CadenceCut.exe"))) {
+    throw "Build failed: CadenceCut.exe not found in $DistDir"
 }
 
 if (Test-Path $GyroflowExe) {
@@ -157,10 +157,10 @@ if (Test-Path $GyroflowExe) {
     }
 }
 
-Write-Host "Build succeeded: $DistDir\TelemetryStudio.exe" -ForegroundColor Green
+Write-Host "Build succeeded: $DistDir\CadenceCut.exe" -ForegroundColor Green
 
 if ($CreateZip) {
-    $ZipPath = Join-Path $RepoRoot "dist\TelemetryStudio-Windows-Portable.zip"
+    $ZipPath = Join-Path $RepoRoot "dist\CadenceCut-Windows-Portable.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
     Write-Host "Creating portable ZIP archive at $ZipPath..." -ForegroundColor Cyan
     Compress-Archive -Path "$DistDir\*" -DestinationPath $ZipPath -CompressionLevel Optimal
@@ -183,7 +183,7 @@ if ($BuildInstaller) {
     }
     Write-Host "Compiling Inno Setup installer..." -ForegroundColor Cyan
     & $IsccPath (Join-Path $RepoRoot "packaging\installer.iss")
-    $SetupExe = Join-Path $RepoRoot "dist\installer\TelemetryStudioSetup.exe"
+    $SetupExe = Join-Path $RepoRoot "dist\installer\CadenceCutSetup.exe"
     if (-not (Test-Path $SetupExe)) {
         throw "Installer build failed: $SetupExe not found."
     }

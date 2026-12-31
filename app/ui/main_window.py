@@ -1,4 +1,4 @@
-"""Main window orchestrating TelemetryStudio preview, timeline, inspector, projects, and diagnostics."""
+"""Main window orchestrating CadenceCut preview, timeline, inspector, projects, and diagnostics."""
 
 from __future__ import annotations
 
@@ -58,7 +58,7 @@ logger = logging.getLogger(__name__)
 
 
 class MainWindow(QMainWindow):
-    """TelemetryStudio dark-mode main desktop application window."""
+    """CadenceCut dark-mode main desktop application window."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -244,7 +244,7 @@ class MainWindow(QMainWindow):
         act_new.triggered.connect(self._on_new_project)
         m_file.addAction(act_new)
 
-        act_open = QAction("&Open Project (.tstudio)…", self)
+        act_open = QAction("&Open Project (.ccut)…", self)
         act_open.setShortcut(QKeySequence.Open)
         act_open.triggered.connect(self._on_open_project)
         m_file.addAction(act_open)
@@ -1139,9 +1139,9 @@ class MainWindow(QMainWindow):
     def _on_open_project(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
-            "Open TelemetryStudio Project",
+            "Open CadenceCut Project",
             str(get_projects_dir()),
-            f"TelemetryStudio Project (*{PROJECT_EXT})",
+            f"CadenceCut Project (*{PROJECT_EXT} *.tstudio)",
         )
         if not path:
             return
@@ -1182,9 +1182,9 @@ class MainWindow(QMainWindow):
     def _on_save_project_as(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
             self,
-            "Save TelemetryStudio Project",
+            "Save CadenceCut Project",
             str(get_projects_dir() / f"untitled{PROJECT_EXT}"),
-            f"TelemetryStudio Project (*{PROJECT_EXT})",
+            f"CadenceCut Project (*{PROJECT_EXT})",
         )
         if not path:
             return
@@ -1210,7 +1210,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self,
             "Diagnostics",
-            f"TelemetryStudio v{APP_VERSION}\n\n"
+            f"CadenceCut v{APP_VERSION}\n\n"
             f"FFmpeg: {get_ffmpeg_path()}\n"
             f"FFprobe: {get_ffprobe_path()}\n"
             f"Gyroflow: {gf_status}\n"

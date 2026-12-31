@@ -48,11 +48,30 @@ class OverlayStylePreset:
 
 
 OVERLAY_THEMES: Dict[str, OverlayStylePreset] = {
+    "alpine_descent": OverlayStylePreset(
+        id="alpine_descent",
+        name="Alpine Descent",
+        description="Left-rail downhill HUD: top-left route trace, stacked MPH/KMH/PWR white numerals, bottom-left elevation slope & grade",
+        accent_hex="#f8fafc",
+        minimal_visible_only=True,
+    ),
     "antigravity": OverlayStylePreset(
         id="antigravity",
         name="Antigravity Glass",
         description="Obsidian translucent glass tiles with indigo-cyan hairline glow & dynamic FTP/HR zones",
         accent_hex="#818cf8",
+    ),
+    "crit_broadcast": OverlayStylePreset(
+        id="crit_broadcast",
+        name="Crit Broadcast",
+        description="High-contrast crit race HUD: jet-black Power & HR meter bars, top-left route map, and circular radial speed dial",
+        accent_hex="#e86520",
+    ),
+    "enduro_hud": OverlayStylePreset(
+        id="enduro_hud",
+        name="Enduro Tactical HUD",
+        description="Carbon tactical telemetry panels with orange accent bars, viewfinder corner ticks, and bottom elevation profile",
+        accent_hex="#ff5a1f",
     ),
     "pure_white": OverlayStylePreset(
         id="pure_white",
@@ -82,6 +101,8 @@ OVERLAY_THEMES: Dict[str, OverlayStylePreset] = {
 }
 
 STRIPPED_BACK_GAUGES = {"speed", "power", "heart_rate", "grade", "route_map"}
+ALPINE_DESCENT_GAUGES = {"route_map", "speed", "power", "elevation_profile", "grade"}
+CRIT_BROADCAST_GAUGES = {"route_map", "speed", "power", "heart_rate", "distance"}
 
 
 @dataclass
@@ -193,22 +214,35 @@ class GaugeLayout:
         return cls(aspect_ratio="9:16", gauges=default_gauges_9_16())
 
     def apply_style_preset(self, preset_id: str, update_visibility: bool = True) -> None:
-        """Apply a visual HUD preset, optionally streamlining visible gauges."""
+        """Apply a visual HUD template, optionally updating gauge positions and visibility."""
         if preset_id not in OVERLAY_THEMES:
             raise ValueError(f"Unknown overlay theme preset: {preset_id}")
         self.theme = preset_id
         preset = OVERLAY_THEMES[preset_id]
-        if update_visibility:
-            if preset.minimal_visible_only:
-                for kind, desc in self.gauges.items():
-                    if kind == "custom_logo":
-                        continue
-                    desc.visible = kind in STRIPPED_BACK_GAUGES
-            else:
-                for kind, desc in self.gauges.items():
-                    if kind == "custom_logo":
-                        continue
-                    desc.visible = True
+        if not update_visibility:
+            return
+
+        # Preserve any user-loaded custom logo path & visibility across template switches
+        prev_logo = self.gauges.get("custom_logo")
+        template_gauges = template_gauges_for_theme(preset_id, self.aspect_ratio)
+        if template_gauges is not None:
+            if prev_logo is not None and "custom_logo" in template_gauges:
+                template_gauges["custom_logo"].custom_image_path = prev_logo.custom_image_path
+                template_gauges["custom_logo"].visible = prev_logo.visible
+            self.gauges = template_gauges
+            return
+
+        # Standard themes restore clean default layout coordinates when coming from a specialized template
+        base = default_gauges_9_16() if self.aspect_ratio == "9:16" else default_gauges_16_9()
+        if prev_logo is not None and "custom_logo" in base:
+            base["custom_logo"].custom_image_path = prev_logo.custom_image_path
+            base["custom_logo"].visible = prev_logo.visible
+        if preset.minimal_visible_only:
+            for kind, desc in base.items():
+                if kind == "custom_logo":
+                    continue
+                desc.visible = kind in STRIPPED_BACK_GAUGES
+        self.gauges = base
 
     def visible_gauges(self) -> List[GaugeDescriptor]:
         return [g for g in self.gauges.values() if g.visible]
@@ -318,3 +352,90 @@ def default_gauges_9_16() -> Dict[str, GaugeDescriptor]:
             "custom_logo", x=0.045, y=0.185, width=0.20, height=0.055, visible=False
         ),
     }
+
+
+def _alpine_descent_gauges_16_9() -> Dict[str, GaugeDescriptor]:
+    """Left-rail downhill HUD: top-left route trace, stacked MPH/KMH/PWR white numerals, bottom-left elevation slope & grade."""
+    return {
+        "route_map": GaugeDescriptor("route_map", x=0.008, y=0.012, width=0.145, height=0.285, opacity=0.95, visible=True),
+        "speed": GaugeDescriptor("speed", x=0.018, y=0.312, width=0.125, height=0.285, opacity=0.95, visible=True),
+        "power": GaugeDescriptor("power", x=0.018, y=0.602, width=0.120, height=0.142, opacity=0.95, visible=True),
+        "elevation_profile": GaugeDescriptor("elevation_profile", x=0.000, y=0.768, width=0.340, height=0.232, opacity=0.94, visible=True),
+        "grade": GaugeDescriptor("grade", x=0.012, y=0.862, width=0.115, height=0.128, opacity=0.96, visible=True),
+        # Secondary metrics hidden by default, cleanly positioned if toggled on
+        "heart_rate": GaugeDescriptor("heart_rate", x=0.870, y=0.030, width=0.110, height=0.110, opacity=0.92, visible=False),
+        "cadence": GaugeDescriptor("cadence", x=0.870, y=0.150, width=0.110, height=0.110, opacity=0.92, visible=False),
+        "altitude": GaugeDescriptor("altitude", x=0.870, y=0.270, width=0.110, height=0.100, opacity=0.92, visible=False),
+        "distance": GaugeDescriptor("distance", x=0.870, y=0.380, width=0.110, height=0.100, opacity=0.92, visible=False),
+        "elapsed_time": GaugeDescriptor("elapsed_time", x=0.870, y=0.490, width=0.110, height=0.100, opacity=0.92, visible=False),
+        "custom_logo": GaugeDescriptor("custom_logo", x=0.880, y=0.030, width=0.095, height=0.075, opacity=0.92, visible=False),
+    }
+
+
+def _alpine_descent_gauges_9_16() -> Dict[str, GaugeDescriptor]:
+    """Vertical 9:16 Alpine Descent left-rail HUD for Shorts/Reels."""
+    return {
+        "route_map": GaugeDescriptor("route_map", x=0.030, y=0.055, width=0.290, height=0.175, opacity=0.95, visible=True),
+        "speed": GaugeDescriptor("speed", x=0.040, y=0.245, width=0.310, height=0.205, opacity=0.95, visible=True),
+        "power": GaugeDescriptor("power", x=0.040, y=0.460, width=0.290, height=0.105, opacity=0.95, visible=True),
+        "elevation_profile": GaugeDescriptor("elevation_profile", x=0.000, y=0.735, width=0.680, height=0.155, opacity=0.94, visible=True),
+        "grade": GaugeDescriptor("grade", x=0.035, y=0.785, width=0.260, height=0.095, opacity=0.96, visible=True),
+        "heart_rate": GaugeDescriptor("heart_rate", x=0.680, y=0.060, width=0.270, height=0.080, opacity=0.92, visible=False),
+        "cadence": GaugeDescriptor("cadence", x=0.680, y=0.150, width=0.270, height=0.080, opacity=0.92, visible=False),
+        "altitude": GaugeDescriptor("altitude", x=0.680, y=0.240, width=0.270, height=0.075, opacity=0.92, visible=False),
+        "distance": GaugeDescriptor("distance", x=0.680, y=0.325, width=0.270, height=0.075, opacity=0.92, visible=False),
+        "elapsed_time": GaugeDescriptor("elapsed_time", x=0.680, y=0.410, width=0.270, height=0.075, opacity=0.92, visible=False),
+        "custom_logo": GaugeDescriptor("custom_logo", x=0.720, y=0.055, width=0.220, height=0.055, opacity=0.92, visible=False),
+    }
+
+
+def _crit_broadcast_gauges_16_9() -> Dict[str, GaugeDescriptor]:
+    """Crit race broadcast HUD: top-left route trace, bottom-left HR & Power fill bars, bottom-right radial speedometer."""
+    return {
+        "route_map": GaugeDescriptor("route_map", x=0.015, y=0.025, width=0.155, height=0.310, opacity=0.95, visible=True),
+        "heart_rate": GaugeDescriptor("heart_rate", x=0.015, y=0.862, width=0.165, height=0.116, opacity=0.94, visible=True),
+        "power": GaugeDescriptor("power", x=0.188, y=0.862, width=0.165, height=0.116, opacity=0.94, visible=True),
+        "distance": GaugeDescriptor("distance", x=0.362, y=0.902, width=0.115, height=0.076, opacity=0.92, visible=True),
+        "speed": GaugeDescriptor("speed", x=0.822, y=0.688, width=0.158, height=0.282, opacity=0.96, visible=True),
+        "cadence": GaugeDescriptor("cadence", x=0.362, y=0.818, width=0.115, height=0.076, opacity=0.92, visible=False),
+        "grade": GaugeDescriptor("grade", x=0.486, y=0.902, width=0.095, height=0.076, opacity=0.92, visible=False),
+        "altitude": GaugeDescriptor("altitude", x=0.486, y=0.818, width=0.095, height=0.076, opacity=0.92, visible=False),
+        "elapsed_time": GaugeDescriptor("elapsed_time", x=0.855, y=0.030, width=0.120, height=0.070, opacity=0.92, visible=False),
+        "elevation_profile": GaugeDescriptor("elevation_profile", x=0.590, y=0.862, width=0.218, height=0.116, opacity=0.92, visible=False),
+        "custom_logo": GaugeDescriptor("custom_logo", x=0.875, y=0.030, width=0.095, height=0.075, opacity=0.92, visible=False),
+    }
+
+
+def _enduro_hud_gauges_16_9() -> Dict[str, GaugeDescriptor]:
+    """Tactical Enduro carbon HUD with top status chips, lower metric cluster, and bottom-right elevation profile."""
+    return {
+        "altitude": GaugeDescriptor("altitude", x=0.028, y=0.048, width=0.095, height=0.068, opacity=0.94, visible=True),
+        "distance": GaugeDescriptor("distance", x=0.130, y=0.048, width=0.095, height=0.068, opacity=0.94, visible=True),
+        "elapsed_time": GaugeDescriptor("elapsed_time", x=0.232, y=0.048, width=0.105, height=0.068, opacity=0.94, visible=True),
+        "route_map": GaugeDescriptor("route_map", x=0.835, y=0.048, width=0.135, height=0.215, opacity=0.94, visible=True),
+        "speed": GaugeDescriptor("speed", x=0.028, y=0.835, width=0.118, height=0.118, opacity=0.95, visible=True),
+        "power": GaugeDescriptor("power", x=0.154, y=0.835, width=0.118, height=0.118, opacity=0.95, visible=True),
+        "heart_rate": GaugeDescriptor("heart_rate", x=0.280, y=0.835, width=0.102, height=0.118, opacity=0.95, visible=True),
+        "cadence": GaugeDescriptor("cadence", x=0.390, y=0.835, width=0.095, height=0.118, opacity=0.95, visible=True),
+        "grade": GaugeDescriptor("grade", x=0.493, y=0.835, width=0.088, height=0.118, opacity=0.95, visible=True),
+        "elevation_profile": GaugeDescriptor("elevation_profile", x=0.735, y=0.825, width=0.235, height=0.128, opacity=0.95, visible=True),
+        "custom_logo": GaugeDescriptor("custom_logo", x=0.028, y=0.128, width=0.095, height=0.075, opacity=0.92, visible=False),
+    }
+
+
+def template_gauges_for_theme(theme_id: str, aspect_ratio: str = "16:9") -> Optional[Dict[str, GaugeDescriptor]]:
+    """Return a specialized template gauge layout for cycling templates, or None for standard themes."""
+    if theme_id == "alpine_descent":
+        return _alpine_descent_gauges_9_16() if aspect_ratio == "9:16" else _alpine_descent_gauges_16_9()
+    if theme_id == "crit_broadcast":
+        if aspect_ratio == "9:16":
+            base = default_gauges_9_16()
+            for k, g in base.items():
+                if k != "custom_logo":
+                    g.visible = k in CRIT_BROADCAST_GAUGES
+            return base
+        return _crit_broadcast_gauges_16_9()
+    if theme_id == "enduro_hud":
+        return default_gauges_9_16() if aspect_ratio == "9:16" else _enduro_hud_gauges_16_9()
+    return None
+

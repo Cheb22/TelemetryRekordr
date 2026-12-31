@@ -5,7 +5,7 @@ when running from source and when frozen via PyInstaller (``sys._MEIPASS`` and t
 executable's ``bin/`` folder), falling back to system ``PATH``.
 
 All writable application data (logs, thumbnail cache, user presets, project files)
-is stored under ``%APPDATA%\\TelemetryStudio`` on Windows (or XDG data directory on
+is stored under ``%APPDATA%\\CadenceCut`` on Windows (or XDG data directory on
 POSIX systems for development/CI).
 """
 
@@ -43,11 +43,11 @@ def get_executable_dir() -> Path:
 
 
 def get_app_data_dir(override: Optional[Path] = None) -> Path:
-    """Return the writable TelemetryStudio data directory, creating it if needed.
+    """Return the writable CadenceCut data directory, creating it if needed.
 
-    On Windows this resolves to ``%APPDATA%\\TelemetryStudio``.
-    On macOS/Linux (dev/CI), falls back to ``$XDG_DATA_HOME/TelemetryStudio`` or
-    ``~/.local/share/TelemetryStudio``.
+    On Windows this resolves to ``%APPDATA%\\CadenceCut``.
+    On macOS/Linux (dev/CI), falls back to ``$XDG_DATA_HOME/CadenceCut`` or
+    ``~/.local/share/CadenceCut``.
     """
     if override is not None:
         base = Path(override)

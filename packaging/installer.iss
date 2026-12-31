@@ -1,13 +1,13 @@
-; Inno Setup 6 script for TelemetryStudioSetup.exe
-; Run after `packaging\build.ps1` has generated `dist\TelemetryStudio\`
+; Inno Setup 6 script for CadenceCutSetup.exe
+; Run after `packaging\build.ps1` has generated `dist\CadenceCut\`
 
-#define MyAppName "TelemetryStudio"
-#define MyAppVersion "1.4.1"
-#define MyAppPublisher "TelemetryStudio"
-#define MyAppExeName "TelemetryStudio.exe"
+#define MyAppName "CadenceCut"
+#define MyAppVersion "1.5.0"
+#define MyAppPublisher "CadenceCut"
+#define MyAppExeName "CadenceCut.exe"
 
 [Setup]
-AppId={{8F54A3E1-9F40-49A2-A1C9-6E12F81A2C44}
+AppId={{C4D3E2F1-9F40-49A2-A1C9-6E12F81A2C55}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -15,7 +15,7 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=..\dist\installer
-OutputBaseFilename=TelemetryStudioSetup
+OutputBaseFilename=CadenceCutSetup
 SetupIconFile=..\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/ultra64
@@ -33,7 +33,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\dist\TelemetryStudio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\CadenceCut\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

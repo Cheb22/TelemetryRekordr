@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller --onedir --windowed build specification for TelemetryStudio (Windows)."""
+"""PyInstaller --onedir --windowed build specification for CadenceCut (Windows)."""
 
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
@@ -61,7 +61,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="TelemetryStudio",
+    name="CadenceCut",
     icon=str(icon_ico) if icon_ico.is_file() else None,
     debug=False,
     bootloader_ignore_signals=False,
@@ -82,5 +82,5 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="TelemetryStudio",
+    name="CadenceCut",
 )

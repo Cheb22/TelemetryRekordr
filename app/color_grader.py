@@ -40,6 +40,17 @@ COLOR_PRESETS: Dict[str, ColorPreset] = {
         temperature=0.0,
         accent_hex="#64748b",
     ),
+    "alpine_cinema": ColorPreset(
+        id="alpine_cinema",
+        name="Alpine Cinema",
+        description="Filmic alpine look: lifted cool-slate shadows, warm olive foliage, soft highlight roll-off",
+        exposure=0.0,
+        contrast=1.04,
+        saturation=0.96,
+        temperature=0.04,
+        accent_hex="#a3a86b",
+        bundled_lut="alpine_cinema.cube",
+    ),
     "gopro_vibrant": ColorPreset(
         id="gopro_vibrant",
         name="GoPro Vibrant",
@@ -116,8 +127,9 @@ class ColorGradeSettings:
         self.temperature = preset.temperature
         if preset.bundled_lut:
             candidate = get_luts_dir() / preset.bundled_lut
-            if candidate.is_file():
-                self.lut_path = str(candidate)
+            self.lut_path = str(candidate) if candidate.is_file() else None
+        else:
+            self.lut_path = None
 
     def reset(self) -> None:
         self.preset = "neutral"

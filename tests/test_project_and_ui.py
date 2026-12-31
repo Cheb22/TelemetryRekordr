@@ -14,7 +14,7 @@ from app.video_probe import MediaInfo
 
 
 def test_paths_and_rotating_logging(tmp_path: Path):
-    data_dir = get_app_data_dir(override=tmp_path / "TelemetryStudio")
+    data_dir = get_app_data_dir(override=tmp_path / "CadenceCut")
     assert data_dir.is_dir()
 
     log_path = setup_logging(app_data_dir=data_dir, install_hooks=False)
@@ -45,7 +45,7 @@ def test_project_tstudio_roundtrip(tmp_path: Path):
         )
     )
 
-    saved = proj.save(tmp_path / "demo.tstudio")
+    saved = proj.save(tmp_path / "demo.ccut")
     loaded = StudioProject.load(saved)
 
     assert loaded.fit_path == "/data/ride.fit"
@@ -65,7 +65,7 @@ def test_main_window_launches_cleanly_in_dark_mode(qapp):
     qapp.processEvents()
 
     assert win.isVisible()
-    assert "TelemetryStudio" in win.windowTitle()
+    assert "CadenceCut" in win.windowTitle()
     assert win.inspector.count() == 4
     assert win.inspector.tabText(0) == "Workflow"
     assert win.inspector.tabText(1) == "Telemetry & Sync"

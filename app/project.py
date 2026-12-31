@@ -1,4 +1,4 @@
-"""Portable .tstudio JSON project serialization for TelemetryStudio."""
+"""Portable .ccut JSON project serialization for CadenceCut (also loads legacy .tstudio files)."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ PROJECT_SCHEMA_VERSION = 2
 
 @dataclass
 class StudioProject:
-    """Complete serializable TelemetryStudio project state."""
+    """Complete serializable CadenceCut project state."""
 
     timeline: Timeline = field(default_factory=Timeline)
     fit_path: Optional[str] = None

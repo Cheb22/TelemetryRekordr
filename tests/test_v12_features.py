@@ -79,9 +79,9 @@ def test_compact_default_metric_sizes_and_style_presets(qapp):
         renderer = OverlayRenderer(layout=l16, series=series)
         tile = renderer.render_single_gauge(l16.gauges["speed"], sample, 160, 96)
         assert not tile.isNull()
-        # Interior background pixel (away from text & rounded corners) is transparent in boxless themes
+        # Interior background pixel (away from text & rounded corners) is transparent in boxless / circular themes
         bg_alpha = tile.pixelColor(145, 18).alpha()
-        if theme_id in ("pure_white", "stripped_back"):
+        if theme_id in ("pure_white", "stripped_back", "alpine_descent", "crit_broadcast"):
             assert bg_alpha == 0
         else:
             assert bg_alpha > 100
@@ -630,4 +630,60 @@ def test_binary_trf_shakiness_parsing(tmp_path: Path):
     assert shaky_rep.recommended_preset == "boost"
     assert shaky_rep.recommended_shakiness == 10
     assert shaky_rep.mean_jitter_px > 20.0
+
+
+def test_alpine_descent_crit_enduro_templates_and_cadencecut_branding(qapp):
+    """Verify Alpine Descent, Crit Broadcast, Enduro HUD templates render cleanly and CadenceCut branding is active."""
+    from app import APP_NAME, PROJECT_EXT
+    from app.gauge_layout import ALPINE_DESCENT_GAUGES, OVERLAY_THEMES
+
+    assert APP_NAME == "CadenceCut"
+    assert PROJECT_EXT == ".ccut"
+    for tid in ("alpine_descent", "crit_broadcast", "enduro_hud"):
+        assert tid in OVERLAY_THEMES
+
+    series = TelemetrySeries(
+        [
+            TelemetryPoint(
+                elapsed_s=0.0, timestamp=1_700_000_000.0, speed_mps=12.0, power_w=220.0,
+                heart_rate_bpm=145.0, cadence_rpm=88.0, altitude_m=2250.0, grade_pct=-5.0,
+                distance_m=0.0, lat=46.570, lon=8.350,
+            ),
+            TelemetryPoint(
+                elapsed_s=42.0, timestamp=1_700_000_042.0, speed_mps=14.3, power_w=0.0,
+                heart_rate_bpm=158.0, cadence_rpm=86.0, altitude_m=2025.0, grade_pct=-6.0,
+                distance_m=12_400.0, lat=46.559, lon=8.368,
+            ),
+            TelemetryPoint(
+                elapsed_s=90.0, timestamp=1_700_000_090.0, speed_mps=16.0, power_w=180.0,
+                heart_rate_bpm=152.0, cadence_rpm=90.0, altitude_m=1800.0, grade_pct=-7.0,
+                distance_m=24_000.0, lat=46.545, lon=8.390,
+            ),
+        ]
+    )
+    sample = series.sample_at(42.0, smoothing="instant")
+
+    for aspect, (w, h) in (("16:9", (640, 360)), ("9:16", (360, 640))):
+        layout = GaugeLayout.default_9_16() if aspect == "9:16" else GaugeLayout.default_16_9()
+        for tid in ("alpine_descent", "crit_broadcast", "enduro_hud"):
+            layout.apply_style_preset(tid, update_visibility=True)
+            if tid == "alpine_descent":
+                vis = {g.kind for g in layout.visible_gauges()}
+                assert vis == ALPINE_DESCENT_GAUGES
+                assert layout.gauges["route_map"].x < 0.05
+                assert layout.gauges["elevation_profile"].x == 0.0
+            renderer = OverlayRenderer(layout=layout, series=series)
+            raw = renderer.render_frame_bytes(sample, w, h)
+            assert len(raw) == w * h * 4
+            assert any(b != 0 for b in raw[3::4])  # non-empty rendered alpha pixels
+
+    # Verify UI applies Alpine Descent template and Alpine Cinema 3D LUT cleanly
+    win = MainWindow()
+    win.inspector._on_theme_clicked("alpine_descent")
+    assert win.project.active_layout.theme == "alpine_descent"
+    win.inspector._on_preset_clicked("alpine_cinema")
+    assert win.project.color_settings.preset == "alpine_cinema"
+    assert win.inspector._edit_lut.text().endswith("alpine_cinema.cube")
+    win.close()
+
 

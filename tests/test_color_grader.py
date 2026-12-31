@@ -33,8 +33,8 @@ def test_color_preset_and_ffmpeg_filter_compilation():
 
 
 def test_windows_path_escaping_for_lut3d():
-    escaped = escape_ffmpeg_filter_path(r"C:\Users\Rider\AppData\Roaming\TelemetryStudio\my'lut.cube")
-    assert escaped == r"C\:/Users/Rider/AppData/Roaming/TelemetryStudio/my\'lut.cube"
+    escaped = escape_ffmpeg_filter_path(r"C:\Users\Rider\AppData\Roaming\CadenceCut\my'lut.cube")
+    assert escaped == r"C\:/Users/Rider/AppData/Roaming/CadenceCut/my\'lut.cube"
 
     settings = ColorGradeSettings(lut_path=r"C:\luts\gopro_vibrant.cube")
     vf = build_video_filter(settings)
@@ -44,7 +44,7 @@ def test_windows_path_escaping_for_lut3d():
 def test_bundled_cube_luts_parse_and_grade_preview_array():
     luts_dir = get_luts_dir()
     cube_files = sorted(luts_dir.glob("*.cube"))
-    assert len(cube_files) >= 4
+    assert len(cube_files) >= 5
 
     cool_lut = luts_dir / "cool_cinematic.cube"
     warm_lut = luts_dir / "golden_hour.cube"
@@ -61,3 +61,30 @@ def test_bundled_cube_luts_parse_and_grade_preview_array():
     warm_settings = ColorGradeSettings(lut_path=str(warm_lut), temperature=0.4, contrast=1.2)
     warm_graded = grade_rgb_array(img, warm_settings)
     assert int(warm_graded[0, 0, 0]) > int(warm_graded[0, 0, 2])
+
+
+def test_alpine_cinema_preset_and_3d_lut():
+    """Verify Alpine Cinema attaches bundled alpine_cinema.cube (lifted slate shadows + warm olive foliage)."""
+    settings = ColorGradeSettings()
+    settings.apply_preset("alpine_cinema")
+    assert settings.preset == "alpine_cinema"
+    assert settings.lut_path is not None and settings.lut_path.endswith("alpine_cinema.cube")
+    vf = build_video_filter(settings)
+    assert "lut3d=" in vf and "alpine_cinema.cube" in vf
+
+    # Switching back to neutral clears bundled LUT
+    settings.apply_preset("neutral")
+    assert settings.lut_path is None
+
+    # Verify lifted cool-slate shadows and olive shift on bright GoPro green grass
+    settings.apply_preset("alpine_cinema")
+    black = np.zeros((8, 8, 3), dtype=np.uint8)
+    graded_black = grade_rgb_array(black, settings)
+    assert int(graded_black[0, 0, 2]) > int(graded_black[0, 0, 0])  # cool slate lift in shadows
+    assert int(graded_black[0, 0, 1]) >= 4  # gently lifted matte black floor
+
+    neon_grass = np.full((8, 8, 3), [40, 190, 50], dtype=np.uint8)
+    graded_grass = grade_rgb_array(neon_grass, settings)
+    # Red rises relative to green (shifting neon green toward warm alpine olive)
+    assert (graded_grass[0, 0, 0] / max(1, graded_grass[0, 0, 1])) > (40.0 / 190.0)
+

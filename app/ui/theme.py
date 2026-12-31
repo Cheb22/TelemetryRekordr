@@ -1,4 +1,4 @@
-"""Antigravity-inspired obsidian dark-mode Qt stylesheet, typography, and palette for TelemetryStudio."""
+"""Antigravity-inspired obsidian dark-mode Qt stylesheet, typography, and palette for CadenceCut."""
 
 from __future__ import annotations
 

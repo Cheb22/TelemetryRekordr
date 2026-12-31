@@ -35,7 +35,7 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
-      - name: Build TelemetryStudio.exe, Portable ZIP, and Setup Installer
+      - name: Build CadenceCut.exe, Portable ZIP, and Setup Installer
         shell: pwsh
         run: |
           .\packaging\build.ps1 -SkipVenv -BuildInstaller -CreateZip
@@ -47,18 +47,18 @@ jobs:
         run: |
           pytest -v tests/
 
-      - name: Upload Windows Installer Artifact (TelemetryStudioSetup.exe)
+      - name: Upload Windows Installer Artifact (CadenceCutSetup.exe)
         uses: actions/upload-artifact@v4
         with:
-          name: TelemetryStudio-Windows-Installer
-          path: dist/installer/TelemetryStudioSetup.exe
+          name: CadenceCut-Windows-Installer
+          path: dist/installer/CadenceCutSetup.exe
           if-no-files-found: error
 
       - name: Upload Portable ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TelemetryStudio-Windows-Portable
-          path: dist/TelemetryStudio-Windows-Portable.zip
+          name: CadenceCut-Windows-Portable
+          path: dist/CadenceCut-Windows-Portable.zip
           if-no-files-found: error
 
       - name: Publish GitHub Release on version tag
@@ -66,5 +66,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/installer/TelemetryStudioSetup.exe
-            dist/TelemetryStudio-Windows-Portable.zip
+            dist/installer/CadenceCutSetup.exe
+            dist/CadenceCut-Windows-Portable.zip

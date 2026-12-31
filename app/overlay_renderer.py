@@ -293,6 +293,9 @@ class OverlayRenderer:
             painter.setRenderHint(QPainter.TextAntialiasing, True)
             painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
+            if self.layout.theme == "enduro_hud":
+                self._draw_enduro_corner_ticks(painter, width, height)
+
             for gauge in self.layout.visible_gauges():
                 gx, gy, gw, gh = gauge.pixel_rect(width, height)
                 painter.save()
@@ -302,6 +305,29 @@ class OverlayRenderer:
         finally:
             painter.end()
         return image
+
+    @staticmethod
+    def _draw_enduro_corner_ticks(painter: QPainter, width: int, height: int) -> None:
+        """Draw crisp white viewfinder L-brackets in all 4 corners for the Enduro Tactical HUD."""
+        margin = max(12.0, min(width, height) * 0.022)
+        arm = max(16.0, min(width, height) * 0.028)
+        thick = max(2.0, min(width, height) * 0.0024)
+        pen = QPen(QColor(255, 255, 255, 215), thick, Qt.SolidLine, Qt.SquareCap, Qt.MiterJoin)
+        painter.save()
+        painter.setPen(pen)
+        # Top-left
+        painter.drawLine(QPointF(margin, margin), QPointF(margin + arm, margin))
+        painter.drawLine(QPointF(margin, margin), QPointF(margin, margin + arm))
+        # Top-right
+        painter.drawLine(QPointF(width - margin, margin), QPointF(width - margin - arm, margin))
+        painter.drawLine(QPointF(width - margin, margin), QPointF(width - margin, margin + arm))
+        # Bottom-left
+        painter.drawLine(QPointF(margin, height - margin), QPointF(margin + arm, height - margin))
+        painter.drawLine(QPointF(margin, height - margin), QPointF(margin, height - margin - arm))
+        # Bottom-right
+        painter.drawLine(QPointF(width - margin, height - margin), QPointF(width - margin - arm, height - margin))
+        painter.drawLine(QPointF(width - margin, height - margin), QPointF(width - margin, height - margin - arm))
+        painter.restore()
 
     def render_frame_bytes(
         self,
@@ -361,6 +387,25 @@ class OverlayRenderer:
         return font
 
     @staticmethod
+    def _alpine_font(size: int, heavy: bool = True, letter_spacing: float = 0.4) -> QFont:
+        """Create tall condensed bold display typography for the Alpine Descent HUD."""
+        font = QFont()
+        font.setFamilies([
+            "Bahnschrift SemiCondensed",
+            "DIN Condensed",
+            "Barlow Condensed",
+            "DejaVu Sans",
+            "Segoe UI Variable Display",
+            "Inter",
+        ])
+        font.setPointSize(max(6, int(size)))
+        font.setWeight(QFont.Black if heavy else QFont.Bold)
+        font.setStretch(QFont.SemiCondensed)
+        if letter_spacing > 0.0:
+            font.setLetterSpacing(QFont.AbsoluteSpacing, letter_spacing)
+        return font
+
+    @staticmethod
     def _draw_shadow_text(
         painter: QPainter,
         rect: QRectF,
@@ -374,6 +419,82 @@ class OverlayRenderer:
         painter.setPen(color)
         painter.drawText(rect, flags, text)
 
+    def _draw_alpine_metric_block(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        label_text: str,
+        value_text: str,
+    ) -> None:
+        """Render a single tall condensed boxless Alpine Descent metric (label directly over giant numeral)."""
+        pad_x = max(2.0, rect.width() * 0.04)
+        lbl_h = rect.height() * 0.28
+        lbl_size = max(7, int(min(rect.height() * 0.175, rect.width() * 0.18)))
+        val_size = max(12, int(min(rect.height() * 0.56, rect.width() * 0.46)))
+
+        lbl_rect = QRectF(rect.left() + pad_x, rect.top(), rect.width() - pad_x * 2, lbl_h)
+        val_rect = QRectF(rect.left() + pad_x, rect.top() + lbl_h * 0.78, rect.width() - pad_x * 2, rect.height() - lbl_h * 0.78)
+
+        painter.setFont(self._alpine_font(lbl_size, heavy=False, letter_spacing=1.0))
+        self._draw_shadow_text(
+            painter, lbl_rect, Qt.AlignLeft | Qt.AlignBottom, label_text.upper(), QColor(248, 250, 252, 232), shadow_alpha=155
+        )
+        painter.setFont(self._alpine_font(val_size, heavy=True, letter_spacing=0.6))
+        self._draw_shadow_text(
+            painter, val_rect, Qt.AlignLeft | Qt.AlignTop, value_text, QColor(255, 255, 255, 245), shadow_alpha=165
+        )
+
+    def _draw_radial_speed_dial(
+        self,
+        painter: QPainter,
+        rect: QRectF,
+        value_text: str,
+        unit_text: str,
+        ratio: float,
+    ) -> None:
+        """Render a circular broadcast radial speedometer dial (used by Crit Broadcast)."""
+        side = min(rect.width(), rect.height())
+        cx = rect.center().x()
+        cy = rect.center().y()
+        rad = max(16.0, side * 0.45)
+        dial_rect = QRectF(cx - rad, cy - rad, rad * 2.0, rad * 2.0)
+
+        # Subtle dark backdrop circle
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(8, 10, 14, 175))
+        painter.drawEllipse(dial_rect)
+
+        arc_w = max(4.0, side * 0.068)
+        arc_rect = dial_rect.adjusted(arc_w * 0.9, arc_w * 0.9, -arc_w * 0.9, -arc_w * 0.9)
+        start_deg = 225.0  # Bottom-left
+        span_total = -270.0  # Clockwise sweep to bottom-right
+
+        # Background arc track
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(255, 255, 255, 48), arc_w, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(arc_rect, int(start_deg * 16), int(span_total * 16))
+
+        # Active orange-gold speed arc
+        clamped = max(0.0, min(1.0, ratio))
+        if clamped > 0.01:
+            arc_grad = QLinearGradient(arc_rect.bottomLeft(), arc_rect.topRight())
+            arc_grad.setColorAt(0.0, QColor("#e86520"))
+            arc_grad.setColorAt(1.0, QColor("#cecf6e"))
+            painter.setPen(QPen(QBrush(arc_grad), arc_w, Qt.SolidLine, Qt.RoundCap))
+            painter.drawArc(arc_rect, int(start_deg * 16), int(span_total * clamped * 16))
+
+        # Center speed number + gold unit label
+        val_size = max(12, int(side * 0.25))
+        painter.setFont(self._alpine_font(val_size, heavy=True, letter_spacing=0.4))
+        val_rect = QRectF(cx - rad * 0.85, cy - rad * 0.45, rad * 1.7, rad * 0.72)
+        self._draw_shadow_text(painter, val_rect, Qt.AlignCenter, value_text, QColor(255, 255, 255, 250), shadow_alpha=180)
+
+        unit_size = max(7, int(side * 0.095))
+        painter.setFont(self._ui_font(unit_size, bold=True, letter_spacing=1.2))
+        unit_rect = QRectF(cx - rad * 0.7, cy + rad * 0.24, rad * 1.4, rad * 0.34)
+        painter.setPen(QColor("#cecf6e"))
+        painter.drawText(unit_rect, Qt.AlignCenter, unit_text)
+
     def _draw_card_bg(
         self,
         painter: QPainter,
@@ -382,7 +503,7 @@ class OverlayRenderer:
         draw_accent_bar: bool = True,
     ) -> None:
         theme = self.layout.theme
-        if theme in ("pure_white", "stripped_back"):
+        if theme in ("pure_white", "stripped_back", "alpine_descent"):
             # Boxless minimal look: zero card background directly over transparent video
             return
 
@@ -390,6 +511,25 @@ class OverlayRenderer:
         radius = max(6.0, min(14.0, radius))
         inner = rect.adjusted(1.0, 1.0, -1.0, -1.0)
         path = QPainterPath()
+
+        if theme == "crit_broadcast":
+            path.addRoundedRect(inner, 4.0, 4.0)
+            painter.fillPath(path, QColor(6, 8, 12, 218))
+            painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0))
+            painter.drawPath(path)
+            return
+
+        if theme == "enduro_hud":
+            path.addRoundedRect(inner, 3.0, 3.0)
+            painter.fillPath(path, QColor(8, 10, 12, 212))
+            painter.setPen(QPen(QColor(255, 255, 255, 36), 1.0))
+            painter.drawPath(path)
+            if draw_accent_bar:
+                bar_h = max(2.5, rect.height() * 0.045)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor("#ff5a1f"))
+                painter.drawRect(QRectF(inner.left(), inner.top(), inner.width(), bar_h))
+            return
 
         if theme == "telemetry_strip":
             path.addRoundedRect(inner, 5.0, 5.0)
@@ -454,10 +594,56 @@ class OverlayRenderer:
         progress_ratio: Optional[float] = None,
     ) -> None:
         theme = self.layout.theme
+
+        if theme == "alpine_descent":
+            short_title = title.upper()
+            if short_title == "POWER":
+                short_title = "PWR"
+            elif short_title == "GRADE":
+                short_title = "GRAD."
+            elif short_title == "HEART RATE":
+                short_title = "BPM"
+            elif short_title == "CADENCE":
+                short_title = "RPM"
+            self._draw_alpine_metric_block(painter, rect, short_title, value_text)
+            return
+
+        if theme == "crit_broadcast":
+            self._draw_card_bg(painter, rect, accent_hex=accent_hex)
+            pad_x = max(7.0, rect.width() * 0.065)
+            pad_y = max(6.0, rect.height() * 0.08)
+            # Thick luminous top meter bar
+            bar_h = max(6.0, rect.height() * 0.21)
+            bar_w = max(12.0, rect.width() - pad_x * 2)
+            bar_rect = QRectF(rect.left() + pad_x, rect.top() + pad_y, bar_w, bar_h)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor(255, 255, 255, 36))
+            painter.drawRoundedRect(bar_rect, 2.0, 2.0)
+            clamped = max(0.0, min(1.0, progress_ratio if progress_ratio is not None else 0.0))
+            if clamped > 0.01:
+                fill_col = QColor(accent_hex) if accent_hex not in ("#818cf8", "#38bdf8") else QColor("#e86520")
+                painter.setBrush(fill_col)
+                painter.drawRoundedRect(QRectF(bar_rect.left(), bar_rect.top(), bar_w * clamped, bar_h), 2.0, 2.0)
+            # Bold white value bottom-left + gold/white unit & label right
+            val_size = max(12, int(min(rect.height() * 0.44, rect.width() * 0.25)))
+            painter.setFont(self._alpine_font(val_size, heavy=True, letter_spacing=0.4))
+            val_rect = QRectF(rect.left() + pad_x, bar_rect.bottom() + 2.0, bar_w * 0.62, rect.bottom() - bar_rect.bottom() - pad_y)
+            painter.setPen(QColor(255, 255, 255, 250))
+            painter.drawText(val_rect, Qt.AlignLeft | Qt.AlignVCenter, value_text)
+
+            unit_size = max(7, int(rect.height() * 0.16))
+            painter.setFont(self._ui_font(unit_size, bold=True, letter_spacing=0.9))
+            right_rect = QRectF(rect.left() + pad_x + bar_w * 0.50, bar_rect.bottom() + 2.0, bar_w * 0.50, rect.bottom() - bar_rect.bottom() - pad_y)
+            lbl = unit_text or title.upper()
+            painter.setPen(QColor("#cecf6e") if unit_text else QColor(220, 226, 236, 220))
+            painter.drawText(right_rect, Qt.AlignRight | Qt.AlignVCenter, lbl)
+            return
+
         boxless = theme in ("pure_white", "stripped_back")
         is_white = theme == "pure_white"
         is_stripped = theme == "stripped_back"
         is_aero = theme == "aero_neon"
+        is_enduro = theme == "enduro_hud"
 
         self._draw_card_bg(painter, rect, accent_hex=accent_hex)
 
@@ -474,7 +660,9 @@ class OverlayRenderer:
             rect.height() * 0.24,
         )
         title_color = QColor(255, 255, 255, 235) if is_white else (
-            QColor(226, 232, 240, 210) if is_stripped else QColor(165, 180, 212, 225)
+            QColor(226, 232, 240, 210) if is_stripped else (
+                QColor(255, 255, 255, 165) if is_enduro else QColor(165, 180, 212, 225)
+            )
         )
         if boxless:
             self._draw_shadow_text(painter, title_rect, Qt.AlignLeft | Qt.AlignVCenter, title.upper(), title_color)
@@ -485,7 +673,7 @@ class OverlayRenderer:
         if badge_text and not is_stripped:
             badge_font = self._ui_font(max(6, int(rect.height() * 0.125)), bold=True, letter_spacing=0.6)
             painter.setFont(badge_font)
-            b_col = QColor(255, 255, 255, 230) if is_white else QColor(accent_hex)
+            b_col = QColor(255, 255, 255, 230) if is_white else (QColor("#ff5a1f") if is_enduro else QColor(accent_hex))
             if boxless:
                 self._draw_shadow_text(painter, title_rect, Qt.AlignRight | Qt.AlignVCenter, badge_text, b_col)
             else:
@@ -494,8 +682,9 @@ class OverlayRenderer:
 
         # Crisp geometric main value
         val_size = max(10, int(min(rect.height() * 0.43, rect.width() * 0.255)))
-        val_font = self._ui_font(val_size, bold=True)
-        val_font.setWeight(QFont.Bold)
+        val_font = self._alpine_font(val_size, heavy=True) if is_enduro else self._ui_font(val_size, bold=True)
+        if not is_enduro:
+            val_font.setWeight(QFont.Bold)
         painter.setFont(val_font)
         val_rect = QRectF(
             rect.left() + pad_x,
@@ -521,7 +710,9 @@ class OverlayRenderer:
                 rect.height() * 0.25,
             )
             u_col = QColor(255, 255, 255, 225) if is_white else (
-                QColor(203, 213, 225, 215) if is_stripped else QColor(accent_hex)
+                QColor(203, 213, 225, 215) if is_stripped else (
+                    QColor("#ff5a1f") if is_enduro else QColor(accent_hex)
+                )
             )
             if boxless:
                 self._draw_shadow_text(painter, unit_rect, Qt.AlignRight | Qt.AlignVCenter, unit_text, u_col)
@@ -546,9 +737,10 @@ class OverlayRenderer:
             clamped = max(0.0, min(1.0, progress_ratio))
             if clamped > 0.01:
                 fill_w = full_w * clamped
+                bar_col = QColor("#ff5a1f") if is_enduro else QColor(accent_hex)
                 p_grad = QLinearGradient(rect.left() + pad_x, bar_y, rect.left() + pad_x + fill_w, bar_y)
-                p_grad.setColorAt(0.0, QColor(accent_hex))
-                p_grad.setColorAt(1.0, QColor(accent_hex).lighter(125))
+                p_grad.setColorAt(0.0, bar_col)
+                p_grad.setColorAt(1.0, bar_col.lighter(125))
                 painter.setBrush(p_grad)
                 painter.drawRoundedRect(
                     QRectF(rect.left() + pad_x, bar_y, fill_w, bar_h), 2.0, 2.0
@@ -562,12 +754,13 @@ class OverlayRenderer:
         sample: Optional[TelemetrySample],
     ) -> None:
         imperial = self.layout.units == "imperial"
+        theme = self.layout.theme
         kind = gauge.kind
 
         if kind == "power":
             pwr = sample.power_w if sample else None
             z_num, z_name, z_col = get_power_zone(pwr, self.layout.ftp_watts)
-            val = f"{pwr:.0f}" if pwr is not None else "--"
+            val = f"{pwr:.0f}" if pwr is not None else ("0" if theme == "alpine_descent" else "--")
             badge = f"Z{z_num}" if z_num > 0 else ""
             ratio = (pwr / (self.layout.ftp_watts * 1.5)) if pwr is not None else 0.0
             self._draw_metric_card(
@@ -575,17 +768,30 @@ class OverlayRenderer:
             )
         elif kind == "speed":
             spd = sample.speed_mps if sample else None
+            if theme == "alpine_descent":
+                # Signature stacked dual-unit Alpine Descent speedometer (MPH over KMH)
+                mph_txt = f"{spd * 2.23693629:.0f}" if spd is not None else "--"
+                kmh_txt = f"{spd * 3.6:.0f}" if spd is not None else "--"
+                half_h = rect.height() * 0.49
+                top_r = QRectF(rect.left(), rect.top(), rect.width(), half_h)
+                bot_r = QRectF(rect.left(), rect.top() + half_h + rect.height() * 0.02, rect.width(), half_h)
+                self._draw_alpine_metric_block(painter, top_r, "MPH", mph_txt)
+                self._draw_alpine_metric_block(painter, bot_r, "KMH", kmh_txt)
+                return
             if spd is not None:
                 conv = spd * 2.23693629 if imperial else spd * 3.6
-                val = f"{conv:.1f}"
+                val = f"{conv:.0f}" if theme == "crit_broadcast" else f"{conv:.1f}"
                 ratio = conv / (45.0 if imperial else 72.0)
             else:
                 val = "--"
                 ratio = 0.0
             unit = "MPH" if imperial else "KM/H"
-            self._draw_metric_card(
-                painter, rect, "Speed", val, unit, accent_hex="#38bdf8", progress_ratio=ratio
-            )
+            if theme == "crit_broadcast":
+                self._draw_radial_speed_dial(painter, rect, val, unit, ratio)
+            else:
+                self._draw_metric_card(
+                    painter, rect, "Speed", val, unit, accent_hex="#38bdf8", progress_ratio=ratio
+                )
         elif kind == "heart_rate":
             hr = sample.heart_rate_bpm if sample else None
             z_num, _, z_col = get_hr_zone(hr, self.layout.max_hr)
@@ -605,7 +811,10 @@ class OverlayRenderer:
         elif kind == "grade":
             grd = sample.grade_pct if sample else None
             if grd is not None:
-                val = f"{grd:+.1f}"
+                if theme == "alpine_descent":
+                    val = f"{int(round(grd)):d}"
+                else:
+                    val = f"{grd:+.1f}"
                 col = "#ef4444" if grd >= 8.0 else ("#fb923c" if grd >= 4.0 else ("#38bdf8" if grd <= -3.0 else "#34d399"))
             else:
                 val = "--"
@@ -646,12 +855,15 @@ class OverlayRenderer:
         sample: Optional[TelemetrySample],
     ) -> None:
         theme = self.layout.theme
-        boxless = theme in ("pure_white", "stripped_back")
-        is_white = theme == "pure_white"
+        boxless = theme in ("pure_white", "stripped_back", "alpine_descent", "crit_broadcast")
+        is_white = theme in ("pure_white", "alpine_descent")
+        is_alpine = theme == "alpine_descent"
+        is_crit = theme == "crit_broadcast"
 
-        self._draw_card_bg(painter, rect, accent_hex="#818cf8")
-        pad = max(8.0, min(rect.width(), rect.height()) * 0.09)
-        title_h = 0.0 if theme == "stripped_back" else max(12.0, rect.height() * 0.12)
+        if not is_crit:
+            self._draw_card_bg(painter, rect, accent_hex="#ff5a1f" if theme == "enduro_hud" else "#818cf8")
+        pad = max(6.0, min(rect.width(), rect.height()) * (0.06 if is_alpine else 0.09))
+        title_h = 0.0 if theme in ("stripped_back", "alpine_descent", "crit_broadcast") else max(12.0, rect.height() * 0.12)
 
         if title_h > 0:
             title_font = self._ui_font(max(6, int(rect.height() * 0.072)), bold=True, letter_spacing=1.15)
@@ -666,9 +878,9 @@ class OverlayRenderer:
 
         plot = QRectF(
             rect.left() + pad,
-            rect.top() + title_h + 5.0,
+            rect.top() + title_h + (2.0 if is_alpine else 5.0),
             max(10.0, rect.width() - pad * 2),
-            max(10.0, rect.height() - title_h - pad - 5.0),
+            max(10.0, rect.height() - title_h - pad - (2.0 if is_alpine else 5.0)),
         )
 
         if not self._proj_track or self._proj_meta is None:
@@ -691,16 +903,18 @@ class OverlayRenderer:
             else:
                 route_path.lineTo(px, py)
 
-        line_w = max(2.0, min(plot.width(), plot.height()) * 0.024)
+        line_w = max(2.0, min(plot.width(), plot.height()) * (0.019 if is_alpine else 0.024))
         painter.setBrush(Qt.NoBrush)
         if boxless:
             # Drop shadow behind crisp white boxless route outline
             painter.save()
-            painter.translate(1.5, 1.5)
-            painter.setPen(QPen(QColor(0, 0, 0, 165), line_w + 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.translate(1.4, 1.4)
+            painter.setPen(QPen(QColor(0, 0, 0, 145), line_w + 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             painter.drawPath(route_path)
             painter.restore()
-            painter.setPen(QPen(QColor(255, 255, 255, 230), line_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            painter.setPen(QPen(QColor(255, 255, 255, 238), line_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        elif theme == "enduro_hud":
+            painter.setPen(QPen(QColor(244, 246, 247, 210), line_w, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         elif theme == "antigravity":
             route_grad = QLinearGradient(plot.topLeft(), plot.bottomRight())
             route_grad.setColorAt(0.0, QColor(129, 140, 248, 210))
@@ -720,11 +934,15 @@ class OverlayRenderer:
                 if -0.05 <= nx <= 1.05 and -0.05 <= ny <= 1.05:
                     cx = plot.left() + max(0.0, min(1.0, nx)) * plot.width()
                     cy = plot.top() + max(0.0, min(1.0, ny)) * plot.height()
-                    r = max(4.2, line_w * 2.1)
+                    r = max(4.2, line_w * (2.4 if is_alpine else 2.1))
                     if is_white:
-                        painter.setPen(QPen(QColor(0, 0, 0, 210), 1.8))
+                        painter.setPen(QPen(QColor(0, 0, 0, 170), 1.6))
                         painter.setBrush(QColor(255, 255, 255, 255))
                         painter.drawEllipse(QPointF(cx, cy), r, r)
+                    elif is_crit or theme == "enduro_hud":
+                        painter.setPen(QPen(QColor(255, 255, 255, 240), 1.6))
+                        painter.setBrush(QColor("#ff5a1f"))
+                        painter.drawEllipse(QPointF(cx, cy), r * 1.15, r * 1.15)
                     else:
                         painter.setPen(Qt.NoPen)
                         painter.setBrush(QColor(99, 102, 241, 85))
@@ -740,46 +958,74 @@ class OverlayRenderer:
         sample: Optional[TelemetrySample],
     ) -> None:
         theme = self.layout.theme
-        boxless = theme in ("pure_white", "stripped_back")
-        is_white = theme == "pure_white"
+        is_alpine = theme == "alpine_descent"
+        boxless = theme in ("pure_white", "stripped_back", "alpine_descent")
+        is_white = theme in ("pure_white", "alpine_descent")
 
-        self._draw_card_bg(painter, rect, accent_hex="#38bdf8")
-        pad = max(8.0, rect.width() * 0.04)
-        title_h = max(12.0, rect.height() * 0.20)
+        self._draw_card_bg(painter, rect, accent_hex="#ff5a1f" if theme == "enduro_hud" else "#38bdf8")
 
-        title_font = self._ui_font(max(6, int(rect.height() * 0.105)), bold=True, letter_spacing=1.15)
-        painter.setFont(title_font)
-
-        imperial = self.layout.units == "imperial"
-        header_right = ""
-        if sample and sample.altitude_m is not None:
-            alt_val = sample.altitude_m * 3.28084 if imperial else sample.altitude_m
-            unit = "ft" if imperial else "m"
-            grade_str = f"  {sample.grade_pct:+.1f}%" if sample.grade_pct is not None else ""
-            header_right = f"{alt_val:.0f}{unit}{grade_str}"
-
-        header_rect = QRectF(rect.left() + pad, rect.top() + 4.0, rect.width() - pad * 2, title_h)
-        if boxless:
-            self._draw_shadow_text(painter, header_rect, Qt.AlignLeft | Qt.AlignVCenter, "ELEVATION", QColor(255, 255, 255, 230))
-            if header_right:
-                self._draw_shadow_text(painter, header_rect, Qt.AlignRight | Qt.AlignVCenter, header_right, QColor(255, 255, 255, 245))
+        if is_alpine:
+            # Signature Alpine Descent bottom-left elevation slope:
+            # Titleless translucent white profile + dual-unit altitude callout (M / FT) above the curve
+            top_pad = max(14.0, rect.height() * 0.22)
+            plot = QRectF(
+                rect.left(),
+                rect.top() + top_pad,
+                max(10.0, rect.width()),
+                max(10.0, rect.height() - top_pad),
+            )
+            if sample and sample.altitude_m is not None:
+                alt_m = sample.altitude_m
+                alt_ft = alt_m * 3.28084
+                alt_size = max(7, int(rect.height() * 0.088))
+                painter.setFont(self._alpine_font(alt_size, heavy=False, letter_spacing=0.7))
+                callout_x = rect.left() + max(8.0, rect.width() * 0.045)
+                callout_rect = QRectF(callout_x, rect.top() + 2.0, rect.width() * 0.55, top_pad + 10.0)
+                self._draw_shadow_text(
+                    painter,
+                    callout_rect,
+                    Qt.AlignLeft | Qt.AlignTop,
+                    f"{alt_m:.0f} M\n{alt_ft:.0f} FT",
+                    QColor(255, 255, 255, 232),
+                    shadow_alpha=155,
+                )
         else:
-            painter.setPen(QColor(165, 180, 212, 225))
-            painter.drawText(header_rect, Qt.AlignLeft | Qt.AlignVCenter, "ELEVATION")
-            if header_right:
-                painter.setPen(QColor("#38bdf8"))
-                painter.drawText(header_rect, Qt.AlignRight | Qt.AlignVCenter, header_right)
+            pad = max(8.0, rect.width() * 0.04)
+            title_h = max(12.0, rect.height() * 0.20)
+            title_font = self._ui_font(max(6, int(rect.height() * 0.105)), bold=True, letter_spacing=1.15)
+            painter.setFont(title_font)
 
-        plot = QRectF(
-            rect.left() + pad,
-            rect.top() + title_h + 5.0,
-            max(10.0, rect.width() - pad * 2),
-            max(10.0, rect.height() - title_h - pad - 4.0),
-        )
+            imperial = self.layout.units == "imperial"
+            header_right = ""
+            if sample and sample.altitude_m is not None:
+                alt_val = sample.altitude_m * 3.28084 if imperial else sample.altitude_m
+                unit = "ft" if imperial else "m"
+                grade_str = f"  {sample.grade_pct:+.1f}%" if sample.grade_pct is not None else ""
+                header_right = f"{alt_val:.0f}{unit}{grade_str}"
+
+            header_rect = QRectF(rect.left() + pad, rect.top() + 4.0, rect.width() - pad * 2, title_h)
+            if boxless:
+                self._draw_shadow_text(painter, header_rect, Qt.AlignLeft | Qt.AlignVCenter, "ELEVATION", QColor(255, 255, 255, 230))
+                if header_right:
+                    self._draw_shadow_text(painter, header_rect, Qt.AlignRight | Qt.AlignVCenter, header_right, QColor(255, 255, 255, 245))
+            else:
+                painter.setPen(QColor(165, 180, 212, 225))
+                painter.drawText(header_rect, Qt.AlignLeft | Qt.AlignVCenter, "ELEVATION")
+                if header_right:
+                    painter.setPen(QColor("#ff5a1f") if theme == "enduro_hud" else QColor("#38bdf8"))
+                    painter.drawText(header_rect, Qt.AlignRight | Qt.AlignVCenter, header_right)
+
+            plot = QRectF(
+                rect.left() + pad,
+                rect.top() + title_h + 5.0,
+                max(10.0, rect.width() - pad * 2),
+                max(10.0, rect.height() - title_h - pad - 4.0),
+            )
 
         if len(self._elev_profile) < 2:
-            painter.setPen(QColor(226, 232, 240, 185) if boxless else QColor(148, 163, 184, 180))
-            painter.drawText(plot, Qt.AlignCenter, "No Elevation Data")
+            if not is_alpine:
+                painter.setPen(QColor(226, 232, 240, 185) if boxless else QColor(148, 163, 184, 180))
+                painter.drawText(plot, Qt.AlignCenter, "No Elevation Data")
             return
 
         d_min, d_max, a_min, a_max = self._elev_bounds
@@ -808,10 +1054,18 @@ class OverlayRenderer:
         fill_path.closeSubpath()
 
         fill_grad = QLinearGradient(plot.topLeft(), plot.bottomLeft())
-        if boxless:
+        if is_alpine:
+            fill_grad.setColorAt(0.0, QColor(255, 255, 255, 92))
+            fill_grad.setColorAt(1.0, QColor(255, 255, 255, 32))
+            stroke_pen = QPen(QColor(255, 255, 255, 245), max(2.2, rect.height() * 0.016))
+        elif boxless:
             fill_grad.setColorAt(0.0, QColor(255, 255, 255, 75))
             fill_grad.setColorAt(1.0, QColor(255, 255, 255, 8))
             stroke_pen = QPen(QColor(255, 255, 255, 235), max(1.8, rect.height() * 0.02))
+        elif theme == "enduro_hud":
+            fill_grad.setColorAt(0.0, QColor(255, 90, 31, 105))
+            fill_grad.setColorAt(1.0, QColor(255, 90, 31, 12))
+            stroke_pen = QPen(QColor("#ff5a1f"), max(1.8, rect.height() * 0.02))
         else:
             fill_grad.setColorAt(0.0, QColor(99, 102, 241, 115))
             fill_grad.setColorAt(0.55, QColor(56, 189, 248, 55))
@@ -830,15 +1084,16 @@ class OverlayRenderer:
         if sample and sample.distance_m is not None:
             nx = max(0.0, min(1.0, (sample.distance_m - d_min) / d_span))
             cx = plot.left() + nx * plot.width()
-            painter.setPen(QPen(QColor(255, 255, 255, 175), 1.2, Qt.DashLine))
-            painter.drawLine(QPointF(cx, plot.top()), QPointF(cx, plot.bottom()))
+            if not is_alpine:
+                painter.setPen(QPen(QColor(255, 255, 255, 175), 1.2, Qt.DashLine))
+                painter.drawLine(QPointF(cx, plot.top()), QPointF(cx, plot.bottom()))
 
             if sample.altitude_m is not None:
                 ny = max(0.0, min(1.0, (sample.altitude_m - a_min) / a_span))
                 cy = plot.bottom() - ny * plot.height()
-                r = max(3.8, rect.height() * 0.042)
+                r = max(3.8, rect.height() * (0.032 if is_alpine else 0.042))
                 painter.setBrush(QColor("#ffffff") if is_white else QColor("#facc15"))
-                painter.setPen(QPen(QColor(15, 23, 42, 230), 1.5))
+                painter.setPen(QPen(QColor(15, 23, 42, 210), 1.5))
                 painter.drawEllipse(QPointF(cx, cy), r, r)
 
     def _draw_custom_logo(

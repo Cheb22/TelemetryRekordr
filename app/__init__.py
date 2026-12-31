@@ -1,5 +1,5 @@
-"""TelemetryStudio — Desktop telemetry video editor and overlay studio."""
+"""CadenceCut — All-in-one cycling video editor, Gyroflow stabilizer, and telemetry HUD studio."""
 
-APP_NAME = "TelemetryStudio"
-APP_VERSION = "1.4.1"
-PROJECT_EXT = ".tstudio"
+APP_NAME = "CadenceCut"
+APP_VERSION = "1.5.0"
+PROJECT_EXT = ".ccut"

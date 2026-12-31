@@ -1408,6 +1408,7 @@ class InspectorPanel(QTabWidget):
         try:
             for pid, btn in self._preset_buttons.items():
                 btn.setChecked(pid == preset_id)
+            self._edit_lut.setText(self._color.lut_path or "")
             self._slider_exp.setValue(int(round(self._color.exposure * 100)))
             self._slider_con.setValue(int(round(self._color.contrast * 100)))
             self._slider_sat.setValue(int(round(self._color.saturation * 100)))
@@ -1519,7 +1520,7 @@ class InspectorPanel(QTabWidget):
         preset = EXPORT_PRESETS[pid]
         ext = preset.container
         flt = f"Video (*{ext})"
-        default_name = f"TelemetryStudio_Export{ext}"
+        default_name = f"CadenceCut_Export{ext}"
         path, _ = QFileDialog.getSaveFileName(self, "Save Export Video", default_name, flt)
         if path:
             if not path.lower().endswith(ext):
