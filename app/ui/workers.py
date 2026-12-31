@@ -20,10 +20,11 @@ from app.fit_parser import TelemetrySeries
 from app.gauge_layout import GaugeLayout
 from app.paths import get_ffmpeg_path, get_thumbnail_cache_dir
 from app.stabilizer import (
+    ShakeReport,
     StabilizationSettings,
     analyze_clip_stabilization,
-    build_stabilize_video_filter,
-    get_trf_cache_path,
+    analyze_trf_shakiness,
+    detect_clip_shakiness,
     probe_stabilization_support,
 )
 from app.timeline import PipClip, Timeline, TransitionBlend
@@ -212,30 +213,30 @@ def build_preview_stream_command(
         # Fast keyframe seek before -i + read only the needed span
         cmd.extend(["-ss", f"{src_start:.4f}", "-t", f"{src_dur:.4f}", "-i", clip.source_path])
 
-        v_chain: List[str] = []
+        # Downscale & cap preview fps FIRST (12-20x faster than filtering full 4K/60fps),
+        # and normalize pixel format to yuv420p for 10-bit HEVC / yuvj420p compatibility.
+        v_chain: List[str] = [
+            f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
+            f"fps={target_fps}",
+            f"scale={w}:{h}:force_original_aspect_ratio=increase",
+            f"crop={w}:{h}",
+            "setsar=1",
+            "format=yuv420p",
+        ]
         if stab is not None:
-            # Use exact cached 2-pass vidstab transform when starting at clip start, otherwise 1-pass deshake preview
-            trf = get_trf_cache_path(clip.source_path, clip.in_point, clip.out_point, stab)
-            if stab.engine == "vidstab" and skip_out <= 0.05 and trf.is_file() and trf.stat().st_size > 64:
-                flt = build_stabilize_video_filter(stab, trf_path=trf)
-            else:
-                preview_stab = StabilizationSettings.from_dict(stab.to_dict())
-                preview_stab.engine = "deshake"
-                flt = build_stabilize_video_filter(preview_stab, trf_path=None)
-            if flt:
-                v_chain.append(flt)
-
-        v_chain.extend(
-            [
-                f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
-                f"scale={w}:{h}:force_original_aspect_ratio=increase",
-                f"crop={w}:{h}",
-                "setsar=1",
-                f"fps={target_fps}",
-                "settb=AVTB",
-                "format=yuv420p",
-            ]
-        )
+            # Lightweight real-time preview stabilization on the already-downscaled preview stream.
+            # FFmpeg's deshake filter strictly requires rx/ry to be multiples of 16 (16, 32, 48, 64).
+            # Full-resolution 2-pass vidstabtransform is applied during export.
+            rx = 32 if stab.shakiness >= 8 else 16
+            v_chain.append(f"deshake=rx={rx}:ry={rx}:edge=mirror")
+            if stab.zoom > 0:
+                z = 1.0 + (stab.zoom / 100.0)
+                v_chain.append(f"crop=iw/{z:.3f}:ih/{z:.3f}")
+                v_chain.append(f"scale={w}:{h}")
+                v_chain.append("setsar=1")
+            if stab.sharpen:
+                v_chain.append("unsharp=3:3:0.5:3:3:0.25")
+        v_chain.append("settb=AVTB")
         filter_parts.append(f"[{idx}:v]{','.join(v_chain)}[v{idx}]")
 
     next_input_idx = len(active)
@@ -500,34 +501,27 @@ class PreviewStreamThread(QThread):
             buf.extend(chunk)
         return bytes(buf) if len(buf) == nbytes else None
 
-    def run(self) -> None:
-        try:
-            cmd, w, h, _ = build_preview_stream_command(
-                timeline=self._timeline,
-                start_time_s=self._start_time_s,
-                width=self._stream_w,
-                height=self._stream_h,
-                fps=self._fps,
-                ffmpeg_bin=self._ffmpeg_bin,
-                stabilization=self._stabilization,
-            )
-        except Exception as exc:
-            self.playback_error.emit(str(exc))
-            return
+    def _run_stream_once(self, stab: Optional[StabilizationSettings]) -> Tuple[int, str]:
+        """Run FFmpeg preview stream once and return (frames_emitted, stderr_text)."""
+        cmd, w, h, _ = build_preview_stream_command(
+            timeline=self._timeline,
+            start_time_s=self._start_time_s,
+            width=self._stream_w,
+            height=self._stream_h,
+            fps=self._fps,
+            ffmpeg_bin=self._ffmpeg_bin,
+            stabilization=stab,
+        )
 
         logger.debug("Starting preview playback stream: %s", " ".join(cmd))
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=w * h * 3 * 2,
-                **_no_window_kwargs(),
-            )
-        except OSError as exc:
-            self.playback_error.emit(f"Could not start FFmpeg preview: {exc}")
-            return
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=w * h * 3 * 2,
+            **_no_window_kwargs(),
+        )
 
         with self._proc_lock:
             self._proc = proc
@@ -536,6 +530,7 @@ class PreviewStreamThread(QThread):
         frame_idx = 0
         start_wall = time.monotonic()
         total_dur = self._timeline.total_duration()
+        stderr_text = ""
 
         try:
             assert proc.stdout is not None
@@ -551,7 +546,6 @@ class PreviewStreamThread(QThread):
                     target_wall = start_wall + (frame_idx / float(self._fps))
                     sleep_s = target_wall - time.monotonic()
                     if sleep_s > 0.002:
-                        # Wake early if stop() is called
                         if self._stop_event.wait(timeout=min(sleep_s, 0.25)):
                             break
 
@@ -566,7 +560,6 @@ class PreviewStreamThread(QThread):
                     self.frame_ready.emit(timeline_t, raw_img, graded_img)
                 frame_idx += 1
         finally:
-            stderr_text = ""
             try:
                 if proc.stdout:
                     proc.stdout.close()
@@ -588,6 +581,34 @@ class PreviewStreamThread(QThread):
                     pass
             with self._proc_lock:
                 self._proc = None
+
+        return frame_idx, stderr_text
+
+    def run(self) -> None:
+        has_stab = self._stabilization is not None and self._stabilization.enabled
+        attempts: List[Optional[StabilizationSettings]] = (
+            [self._stabilization, None] if has_stab else [None]
+        )
+        frame_idx = 0
+        stderr_text = ""
+
+        for idx, attempt_stab in enumerate(attempts):
+            if self._stop_event.is_set():
+                return
+            try:
+                frame_idx, stderr_text = self._run_stream_once(attempt_stab)
+            except Exception as exc:
+                stderr_text = str(exc)
+                frame_idx = 0
+
+            if frame_idx > 0 or self._stop_event.is_set():
+                break
+
+            if idx == 0 and attempt_stab is not None:
+                logger.warning(
+                    "Stabilized preview produced 0 frames (%s); retrying plain preview playback.",
+                    stderr_text[-240:],
+                )
 
         if not self._stop_event.is_set():
             if frame_idx == 0 and stderr_text:
@@ -706,6 +727,8 @@ class StabilizeAnalyzeThread(QThread):
             return
 
         n = len(segs)
+        first_trf: Optional[Path] = None
+        first_w: int = 1920
         for idx, seg in enumerate(segs):
             if self._cancel.is_set():
                 self.analysis_finished.emit(False, "Analysis cancelled.")
@@ -720,7 +743,7 @@ class StabilizeAnalyzeThread(QThread):
                 )
 
             try:
-                analyze_clip_stabilization(
+                trf = analyze_clip_stabilization(
                     source_path=clip.source_path,
                     in_point=clip.in_point,
                     out_point=clip.out_point,
@@ -729,12 +752,65 @@ class StabilizeAnalyzeThread(QThread):
                     progress_cb=_cb,
                     cancel_check=self._cancel.is_set,
                 )
+                if first_trf is None:
+                    first_trf = trf
+                    first_w = clip.media_info.width or 1920
             except Exception as exc:
                 self.analysis_finished.emit(False, str(exc))
                 return
 
+        detail = f"Stabilization ready for {n} clip(s)."
+        if first_trf is not None:
+            try:
+                report = analyze_trf_shakiness(first_trf, reference_width=first_w)
+                detail = f"Ready for {n} clip(s) · {report.summary}"
+            except Exception:
+                pass
         self.progress_changed.emit(1.0, f"All {n} clip(s) analyzed & cached!")
-        self.analysis_finished.emit(True, f"Stabilization ready for {n} clip(s).")
+        self.analysis_finished.emit(True, detail)
+
+
+class ShakeDetectThread(QThread):
+    """Fast (~1-2s) background scan that measures cycling camera shake and suggests optimal vidstab settings."""
+
+    detection_finished = Signal(bool, object, str)  # (success, Optional[ShakeReport], message)
+
+    def __init__(
+        self,
+        source_path: str,
+        sample_start_s: float = 0.0,
+        sample_duration_s: float = 6.0,
+        use_hwaccel: bool = True,
+        ffmpeg_bin: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._source_path = source_path
+        self._sample_start_s = float(sample_start_s)
+        self._sample_duration_s = float(sample_duration_s)
+        self._use_hwaccel = bool(use_hwaccel)
+        self._ffmpeg_bin = ffmpeg_bin or get_ffmpeg_path()
+
+    def run(self) -> None:
+        has_vidstab, _ = probe_stabilization_support(self._ffmpeg_bin)
+        if not has_vidstab:
+            self.detection_finished.emit(
+                False,
+                None,
+                "FFmpeg build does not include vidstabdetect for shakiness measurement.",
+            )
+            return
+        try:
+            report: ShakeReport = detect_clip_shakiness(
+                source_path=self._source_path,
+                sample_start_s=self._sample_start_s,
+                sample_duration_s=self._sample_duration_s,
+                use_hwaccel=self._use_hwaccel,
+                ffmpeg_bin=self._ffmpeg_bin,
+            )
+            self.detection_finished.emit(True, report, report.summary)
+        except Exception as exc:
+            self.detection_finished.emit(False, None, f"Shake detection failed: {exc}")
 
 
 class ExportThread(QThread):

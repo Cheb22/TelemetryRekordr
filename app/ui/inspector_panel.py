@@ -45,6 +45,7 @@ class InspectorPanel(QTabWidget):
     import_videos_requested = Signal()
     import_folder_requested = Signal()
     stabilization_changed = Signal()
+    stabilize_detect_shake_requested = Signal()
     stabilize_analyze_requested = Signal()
     stabilize_cancel_requested = Signal()
 
@@ -142,7 +143,7 @@ class InspectorPanel(QTabWidget):
         self._wf_labels: Dict[str, QLabel] = {}
         step_defs = [
             ("clips", "1. Import GoPro Footage", "Import…", lambda: self.import_videos_requested.emit()),
-            ("stab", "2. Stabilize Footage", "Auto-Smooth", lambda: self._on_stab_preset_clicked("hypersmooth")),
+            ("stab", "2. Stabilize Footage", "Cycling Smooth", lambda: self._on_stab_preset_clicked("cycling_road")),
             ("fit", "3. Sync .fit Telemetry", "Sync Tab →", lambda: self.setCurrentIndex(1)),
             ("style", "4. Overlay Style & Grade", "Colour Tab →", lambda: self.setCurrentIndex(2)),
             ("music", "5. Mix MP3 Background Audio", "Add MP3…", lambda: self.music_import_requested.emit()),
@@ -165,13 +166,13 @@ class InspectorPanel(QTabWidget):
         vbox.addWidget(grp_steps)
 
         # GoPro-Like Image Stabilization Studio
-        grp_stab = QGroupBox("Video Stabilization (HyperSmooth)")
+        grp_stab = QGroupBox("Cycling Video Stabilization (vidstab)")
         stab_v = QVBoxLayout(grp_stab)
         stab_v.setSpacing(9)
 
         hint = QLabel(
-            "Built for GoPro Hero footage without in-camera stabilization. "
-            "Uses 2-pass optical-flow smoothing (vidstab) with hardware HEVC decode & adaptive zoom."
+            "2-pass FFmpeg vidstabdetect + vidstabtransform (Gaussian smoothing & hardware HEVC decode). "
+            "Edit preview uses fast downscaled smoothing; Export applies full-resolution 2-pass stabilization."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
@@ -181,6 +182,7 @@ class InspectorPanel(QTabWidget):
         stab_grid.setSpacing(7)
         accents = {
             "off": "#64748b",
+            "cycling_road": "#34d399",
             "gentle": "#38bdf8",
             "hypersmooth": "#818cf8",
             "boost": "#22d3ee",
@@ -200,20 +202,45 @@ class InspectorPanel(QTabWidget):
 
         sform = QFormLayout()
         sform.setSpacing(8)
+
+        self._slider_stab_shakiness = QSlider(Qt.Horizontal)
+        self._slider_stab_shakiness.setRange(1, 10)
+        self._slider_stab_shakiness.setValue(7)
+        self._slider_stab_shakiness.setToolTip(
+            "vidstabdetect shakiness (1 = smooth gimbal, 7 = road cycling, 10 = rough gravel / MTB)"
+        )
+        self._lbl_stab_shakiness = QLabel("7 / 10")
+        self._lbl_stab_shakiness.setFixedWidth(46)
+        self._lbl_stab_shakiness.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._slider_stab_shakiness.valueChanged.connect(self._on_stab_sliders_changed)
+        sform.addRow("Shakiness:", self._pair_slider(self._slider_stab_shakiness, self._lbl_stab_shakiness))
+
+        self._slider_stab_accuracy = QSlider(Qt.Horizontal)
+        self._slider_stab_accuracy.setRange(5, 15)
+        self._slider_stab_accuracy.setValue(15)
+        self._slider_stab_accuracy.setToolTip(
+            "vidstabdetect motion-vector tracking accuracy (12-15 recommended for cycling roads)"
+        )
+        self._lbl_stab_accuracy = QLabel("15 / 15")
+        self._lbl_stab_accuracy.setFixedWidth(46)
+        self._lbl_stab_accuracy.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._slider_stab_accuracy.valueChanged.connect(self._on_stab_sliders_changed)
+        sform.addRow("Detect Accuracy:", self._pair_slider(self._slider_stab_accuracy, self._lbl_stab_accuracy))
+
         self._slider_stab_smooth = QSlider(Qt.Horizontal)
         self._slider_stab_smooth.setRange(5, 60)
-        self._slider_stab_smooth.setValue(22)
-        self._lbl_stab_smooth = QLabel("22 fr")
-        self._lbl_stab_smooth.setFixedWidth(42)
+        self._slider_stab_smooth.setValue(30)
+        self._lbl_stab_smooth = QLabel("30 fr")
+        self._lbl_stab_smooth.setFixedWidth(46)
         self._lbl_stab_smooth.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._slider_stab_smooth.valueChanged.connect(self._on_stab_sliders_changed)
         sform.addRow("Smoothness:", self._pair_slider(self._slider_stab_smooth, self._lbl_stab_smooth))
 
         self._slider_stab_zoom = QSlider(Qt.Horizontal)
         self._slider_stab_zoom.setRange(0, 15)
-        self._slider_stab_zoom.setValue(4)
-        self._lbl_stab_zoom = QLabel("4%")
-        self._lbl_stab_zoom.setFixedWidth(42)
+        self._slider_stab_zoom.setValue(5)
+        self._lbl_stab_zoom = QLabel("5%")
+        self._lbl_stab_zoom.setFixedWidth(46)
         self._lbl_stab_zoom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._slider_stab_zoom.valueChanged.connect(self._on_stab_sliders_changed)
         sform.addRow("Edge Crop/Zoom:", self._pair_slider(self._slider_stab_zoom, self._lbl_stab_zoom))
@@ -238,16 +265,25 @@ class InspectorPanel(QTabWidget):
         self._stab_progress.setVisible(False)
         stab_v.addWidget(self._stab_progress)
 
-        self._lbl_stab_status = QLabel("Stabilization Off — pick a preset above to smooth GoPro shake")
+        self._lbl_stab_status = QLabel("Stabilization Off — pick a preset or click Auto-Detect Shake")
         self._lbl_stab_status.setWordWrap(True)
         self._lbl_stab_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
         stab_v.addWidget(self._lbl_stab_status)
+
+        detect_row = QHBoxLayout()
+        self._btn_stab_detect_shake = QPushButton("Auto-Detect Shake")
+        self._btn_stab_detect_shake.setToolTip(
+            "Scans a 6-second sample of your cycling clip (~1-2s) to measure jitter and set optimal shakiness, smoothing & zoom"
+        )
+        self._btn_stab_detect_shake.clicked.connect(self.stabilize_detect_shake_requested.emit)
+        detect_row.addWidget(self._btn_stab_detect_shake)
+        stab_v.addLayout(detect_row)
 
         an_row = QHBoxLayout()
         self._btn_stab_analyze = QPushButton("Analyze Clips (HEVC)")
         self._btn_stab_analyze.setProperty("accent", "true")
         self._btn_stab_analyze.setToolTip(
-            "Pre-compute Pass 1 motion vectors with hardware HEVC decode so stabilized preview & export start immediately"
+            "Pre-compute full Pass 1 motion vectors (.trf) with hardware HEVC decode for export"
         )
         self._btn_stab_analyze.clicked.connect(self.stabilize_analyze_requested.emit)
         an_row.addWidget(self._btn_stab_analyze, 2)
@@ -771,6 +807,10 @@ class InspectorPanel(QTabWidget):
             # Workflow / Stabilization tab
             for sid, btn in self._stab_buttons.items():
                 btn.setChecked(sid == self._stabilization.preset)
+            self._slider_stab_shakiness.setValue(self._stabilization.shakiness)
+            self._lbl_stab_shakiness.setText(f"{self._stabilization.shakiness} / 10")
+            self._slider_stab_accuracy.setValue(self._stabilization.accuracy)
+            self._lbl_stab_accuracy.setText(f"{self._stabilization.accuracy} / 15")
             self._slider_stab_smooth.setValue(self._stabilization.smoothing)
             self._lbl_stab_smooth.setText(f"{self._stabilization.smoothing} fr")
             self._slider_stab_zoom.setValue(self._stabilization.zoom)
@@ -778,11 +818,14 @@ class InspectorPanel(QTabWidget):
             self._chk_stab_hevc_hwaccel.setChecked(self._stabilization.use_hevc_hwaccel)
             self._chk_stab_sharpen.setChecked(self._stabilization.sharpen)
             stab_on = self._stabilization.enabled
+            is_vidstab = self._stabilization.engine == "vidstab"
+            self._slider_stab_shakiness.setEnabled(stab_on)
+            self._slider_stab_accuracy.setEnabled(stab_on and is_vidstab)
             self._slider_stab_smooth.setEnabled(stab_on)
             self._slider_stab_zoom.setEnabled(stab_on)
-            self._chk_stab_hevc_hwaccel.setEnabled(stab_on and self._stabilization.engine == "vidstab")
+            self._chk_stab_hevc_hwaccel.setEnabled(stab_on and is_vidstab)
             self._chk_stab_sharpen.setEnabled(stab_on)
-            self._btn_stab_analyze.setEnabled(stab_on and self._stabilization.engine == "vidstab")
+            self._btn_stab_analyze.setEnabled(stab_on and is_vidstab)
 
             # Telemetry tab
             self._spin_offset.setValue(offset_s)
@@ -894,6 +937,7 @@ class InspectorPanel(QTabWidget):
 
     def set_stabilization_status(self, text: str, progress: Optional[float] = None, running: bool = False) -> None:
         self._lbl_stab_status.setText(text)
+        self._btn_stab_detect_shake.setEnabled(not running)
         self._btn_stab_analyze.setEnabled(
             (not running) and self._stabilization.enabled and self._stabilization.engine == "vidstab"
         )
@@ -1012,6 +1056,10 @@ class InspectorPanel(QTabWidget):
         try:
             for sid, btn in self._stab_buttons.items():
                 btn.setChecked(sid == preset_id)
+            self._slider_stab_shakiness.setValue(self._stabilization.shakiness)
+            self._lbl_stab_shakiness.setText(f"{self._stabilization.shakiness} / 10")
+            self._slider_stab_accuracy.setValue(self._stabilization.accuracy)
+            self._lbl_stab_accuracy.setText(f"{self._stabilization.accuracy} / 15")
             self._slider_stab_smooth.setValue(self._stabilization.smoothing)
             self._lbl_stab_smooth.setText(f"{self._stabilization.smoothing} fr")
             self._slider_stab_zoom.setValue(self._stabilization.zoom)
@@ -1019,11 +1067,14 @@ class InspectorPanel(QTabWidget):
             self._chk_stab_hevc_hwaccel.setChecked(self._stabilization.use_hevc_hwaccel)
             self._chk_stab_sharpen.setChecked(self._stabilization.sharpen)
             stab_on = self._stabilization.enabled
+            is_vidstab = self._stabilization.engine == "vidstab"
+            self._slider_stab_shakiness.setEnabled(stab_on)
+            self._slider_stab_accuracy.setEnabled(stab_on and is_vidstab)
             self._slider_stab_smooth.setEnabled(stab_on)
             self._slider_stab_zoom.setEnabled(stab_on)
-            self._chk_stab_hevc_hwaccel.setEnabled(stab_on and self._stabilization.engine == "vidstab")
+            self._chk_stab_hevc_hwaccel.setEnabled(stab_on and is_vidstab)
             self._chk_stab_sharpen.setEnabled(stab_on)
-            self._btn_stab_analyze.setEnabled(stab_on and self._stabilization.engine == "vidstab")
+            self._btn_stab_analyze.setEnabled(stab_on and is_vidstab)
         finally:
             self._syncing = False
         if self._stabilization.enabled:
@@ -1031,10 +1082,14 @@ class InspectorPanel(QTabWidget):
         self.stabilization_changed.emit()
 
     def _on_stab_sliders_changed(self) -> None:
+        self._lbl_stab_shakiness.setText(f"{self._slider_stab_shakiness.value()} / 10")
+        self._lbl_stab_accuracy.setText(f"{self._slider_stab_accuracy.value()} / 15")
         self._lbl_stab_smooth.setText(f"{self._slider_stab_smooth.value()} fr")
         self._lbl_stab_zoom.setText(f"{self._slider_stab_zoom.value()}%")
         if self._syncing:
             return
+        self._stabilization.shakiness = self._slider_stab_shakiness.value()
+        self._stabilization.accuracy = self._slider_stab_accuracy.value()
         self._stabilization.smoothing = self._slider_stab_smooth.value()
         self._stabilization.zoom = self._slider_stab_zoom.value()
         self._stabilization.use_hevc_hwaccel = self._chk_stab_hevc_hwaccel.isChecked()

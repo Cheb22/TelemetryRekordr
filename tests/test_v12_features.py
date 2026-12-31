@@ -319,3 +319,113 @@ def test_live_2pass_stabilization_and_mp3_mix_export(qapp, tmp_path: Path):
     out_info = probe_video(out_mp4)
     assert out_info.width == 320 and out_info.height == 180
     assert out_info.has_audio is True
+
+
+def test_cycling_preset_and_trf_shakiness_analysis(tmp_path: Path):
+    from app.stabilizer import analyze_trf_shakiness
+
+    stab = StabilizationSettings()
+    stab.apply_preset("cycling_road")
+    assert stab.enabled is True
+    assert stab.shakiness == 7
+    assert stab.smoothing == 30
+    assert stab.zoom == 5
+
+    trf = tmp_path / "cycling.trf"
+    cmd1 = build_vidstab_detect_command("ride.mp4", 0.0, 10.0, trf, stab, ffmpeg_bin="ffmpeg")
+    vf1 = cmd1[cmd1.index("-vf") + 1]
+    assert "shakiness=7" in vf1 and "mincontrast=0.25" in vf1 and "stepsize=6" in vf1
+
+    flt2 = build_stabilize_video_filter(stab, trf_path=trf)
+    assert "smoothing=30" in flt2 and "optalgo=gauss" in flt2 and "zoom=5" in flt2
+
+    # Calm road synthetic .trf (steady smooth forward pan, near-zero jitter)
+    calm_trf = tmp_path / "calm.trf"
+    calm_lines = ["VID.STAB 1"] + [
+        f"Frame {i} (List 3 [(LM 1 0 100 100 32 0.5 0.1),(LM 1 0 200 100 32 0.5 0.1),(LM 1 0 300 100 32 0.5 0.1)])"
+        for i in range(1, 20)
+    ]
+    calm_trf.write_text("\n".join(calm_lines), encoding="utf-8")
+    calm_rep = analyze_trf_shakiness(calm_trf, reference_width=1920)
+    assert calm_rep.recommended_preset == "gentle"
+    assert calm_rep.mean_jitter_px < 1.8
+
+    # Rough gravel / MTB synthetic .trf (heavy alternating +/-15px vibration)
+    shaky_trf = tmp_path / "shaky.trf"
+    shaky_lines = ["VID.STAB 1"] + [
+        f"Frame {i} (List 3 [(LM {15 if i % 2 == 0 else -15} {10 if i % 2 == 0 else -10} 100 100 32 0.5 0.1)])"
+        for i in range(1, 20)
+    ]
+    shaky_trf.write_text("\n".join(shaky_lines), encoding="utf-8")
+    shaky_rep = analyze_trf_shakiness(shaky_trf, reference_width=1920)
+    assert shaky_rep.recommended_preset == "boost"
+    assert shaky_rep.recommended_shakiness == 10
+    assert shaky_rep.mean_jitter_px > 9.0
+
+
+@pytest.mark.skipif(not has_ffmpeg(), reason="FFmpeg required for stabilized preview playback test")
+def test_stabilized_edit_preview_playback_order_and_live_stream(qapp, tmp_path: Path):
+    from app.stabilizer import detect_clip_shakiness
+    from app.ui.workers import PreviewStreamThread, build_preview_stream_command
+
+    ffmpeg = get_ffmpeg_path()
+    clip_path = tmp_path / "GX010099.MP4"
+    r = subprocess.run(
+        [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=1.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            str(clip_path),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, r.stderr
+
+    tl = Timeline()
+    tl.add_clip(probe_video(clip_path))
+    stab = StabilizationSettings()
+    stab.apply_preset("cycling_road")
+
+    # Verify every enabled stabilization preset builds a valid preview filter (rx/ry multiple of 16, scale before deshake)
+    from app.stabilizer import STABILIZATION_PRESETS
+    import re as _re
+
+    for pid in STABILIZATION_PRESETS:
+        if pid == "off":
+            continue
+        p_stab = StabilizationSettings()
+        p_stab.apply_preset(pid)
+        cmd, w, h, _ = build_preview_stream_command(tl, 0.0, 640, 360, 24, stabilization=p_stab)
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        assert fc.index("scale=640:360") < fc.index("deshake=")
+        assert fc.index("format=yuv420p") < fc.index("deshake=")
+        assert fc.index("fps=24") < fc.index("deshake=")
+        m = _re.search(r"deshake=rx=(\d+):ry=(\d+)", fc)
+        assert m is not None
+        assert int(m.group(1)) % 16 == 0 and int(m.group(2)) % 16 == 0
+
+    # Verify PreviewStreamThread streams frames smoothly when stabilization is enabled (without fallback)
+    frames = []
+    errors = []
+    stream = PreviewStreamThread(
+        timeline=tl,
+        start_time_s=0.0,
+        preview_w=640,
+        preview_h=360,
+        color_settings=ColorGradeSettings(),
+        fps=24,
+        stabilization=stab,
+    )
+    stream.frame_ready.connect(lambda t, raw, graded: frames.append((t, raw.width(), raw.height())))
+    stream.playback_error.connect(errors.append)
+    stream.start()
+    assert stream.wait(10000), "Stabilized preview stream timed out!"
+    qapp.processEvents()
+    assert errors == [], f"Preview playback failed: {errors}"
+    assert len(frames) >= 10
+    assert frames[0][1] == 640 and frames[0][2] == 360
+
+    # Verify fast Auto-Detect Shake runs cleanly on real video
+    rep = detect_clip_shakiness(clip_path, sample_start_s=0.0, sample_duration_s=1.2, use_hwaccel=False, cache_dir=tmp_path)
+    assert rep.frames_analyzed >= 10
+    assert rep.recommended_preset in ("gentle", "cycling_road", "hypersmooth", "boost")

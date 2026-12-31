@@ -30,7 +30,7 @@ from app.paths import (
     has_ffmpeg,
 )
 from app.project import StudioProject
-from app.stabilizer import STABILIZATION_PRESETS
+from app.stabilizer import STABILIZATION_PRESETS, ShakeReport
 from app.timeline import AudioTrack
 from app.ui.inspector_panel import InspectorPanel
 from app.ui.preview_canvas import PreviewCanvas
@@ -40,6 +40,7 @@ from app.ui.workers import (
     ExportThread,
     FrameDecodeWorker,
     PreviewStreamThread,
+    ShakeDetectThread,
     StabilizeAnalyzeThread,
     ThumbnailWorker,
 )
@@ -80,6 +81,7 @@ class MainWindow(QMainWindow):
 
         self._preview_stream: Optional[PreviewStreamThread] = None
         self._stabilize_thread: Optional[StabilizeAnalyzeThread] = None
+        self._shake_detect_thread: Optional[ShakeDetectThread] = None
         self._export_thread: Optional[ExportThread] = None
         self._encoder_probe_thread: Optional[EncoderProbeThread] = None
 
@@ -147,6 +149,7 @@ class MainWindow(QMainWindow):
         self.inspector.import_videos_requested.connect(self._on_import_videos)
         self.inspector.import_folder_requested.connect(self._on_import_folder)
         self.inspector.stabilization_changed.connect(self._on_stabilization_changed)
+        self.inspector.stabilize_detect_shake_requested.connect(self._on_stabilize_detect_shake)
         self.inspector.stabilize_analyze_requested.connect(self._on_stabilize_analyze)
         self.inspector.stabilize_cancel_requested.connect(self._on_stabilize_cancel)
 
@@ -672,19 +675,76 @@ class MainWindow(QMainWindow):
         stab = self.project.stabilization
         if not stab.enabled:
             self.inspector.set_stabilization_status(
-                "Stabilization Off — pick a preset above to smooth GoPro shake"
+                "Stabilization Off — pick a preset or click Auto-Detect Shake"
             )
         elif stab.engine == "deshake":
             self.inspector.set_stabilization_status(
-                "Fast 1-Pass Deshake enabled — applies automatically on preview & export"
+                f"Fast 1-Pass Deshake (shakiness={stab.shakiness}, zoom={stab.zoom}%) — applies live in preview & export"
             )
         else:
             preset_name = STABILIZATION_PRESETS.get(stab.preset).name if stab.preset in STABILIZATION_PRESETS else stab.preset
-            hw_note = " (HEVC hwaccel)" if stab.use_hevc_hwaccel else " (CPU decode)"
+            hw_note = "HEVC hwaccel" if stab.use_hevc_hwaccel else "CPU decode"
             self.inspector.set_stabilization_status(
-                f"{preset_name}{hw_note} enabled — click 'Analyze Clips (HEVC)' or it will auto-analyze during export."
+                f"{preset_name} (shakiness={stab.shakiness}, smoothing={stab.smoothing}, zoom={stab.zoom}%, {hw_note}) — "
+                "fast preview active; export uses full 2-pass vidstab."
             )
         self._refresh_workflow_checklist()
+        # If video is currently playing, restart the stream seamlessly with the new stabilization setting
+        if self._preview_stream is not None:
+            self._on_play_toggled(True)
+
+    def _on_stabilize_detect_shake(self) -> None:
+        if not self.project.timeline.clips:
+            QMessageBox.information(self, "Auto-Detect Shake", "Import at least one video clip first.")
+            return
+        if not has_ffmpeg():
+            QMessageBox.critical(self, "FFmpeg Missing", "FFmpeg executable was not found.")
+            return
+        if self._shake_detect_thread is not None and self._shake_detect_thread.isRunning():
+            return
+
+        # Sample around the current playhead (or 20% into the first clip so rider is moving)
+        mapping = self.project.timeline.map_timeline_time(self._playhead)
+        if mapping is not None:
+            clip = mapping.clip
+            sample_start = max(clip.in_point, mapping.source_time_s)
+            clip_end = clip.out_point if clip.out_point is not None else clip.media_info.duration
+        else:
+            clip = self.project.timeline.clips[0]
+            clip_end = clip.out_point if clip.out_point is not None else clip.media_info.duration
+            sample_start = clip.in_point + min(5.0, max(0.0, (clip_end - clip.in_point) * 0.2))
+        sample_dur = min(6.0, max(1.0, clip_end - sample_start))
+
+        self.inspector.set_stabilization_status(
+            f"Measuring cycling camera shake on {clip.label} ({sample_dur:.0f}s sample)…",
+            running=True,
+        )
+        self._shake_detect_thread = ShakeDetectThread(
+            source_path=clip.source_path,
+            sample_start_s=sample_start,
+            sample_duration_s=sample_dur,
+            use_hwaccel=self.project.stabilization.use_hevc_hwaccel,
+            parent=self,
+        )
+        self._shake_detect_thread.detection_finished.connect(self._on_shake_detect_finished)
+        self._shake_detect_thread.start()
+
+    def _on_shake_detect_finished(self, success: bool, report: Optional[ShakeReport], message: str) -> None:
+        if success and report is not None:
+            stab = self.project.stabilization
+            stab.apply_preset(report.recommended_preset)
+            stab.shakiness = report.recommended_shakiness
+            stab.smoothing = report.recommended_smoothing
+            stab.zoom = report.recommended_zoom
+            self.inspector.prefer_hevc_encoder()
+            self._sync_inspector_from_project()
+            self.inspector.set_stabilization_status(report.summary, running=False)
+            self.statusBar().showMessage(report.summary, 6000)
+            if self._preview_stream is not None:
+                self._on_play_toggled(True)
+        else:
+            self.inspector.set_stabilization_status(message, running=False)
+            self.statusBar().showMessage(message, 5000)
 
     def _on_stabilize_analyze(self) -> None:
         if not self.project.timeline.clips:
@@ -1105,6 +1165,8 @@ class MainWindow(QMainWindow):
         if self._stabilize_thread is not None and self._stabilize_thread.isRunning():
             self._stabilize_thread.cancel()
             self._stabilize_thread.wait(2000)
+        if self._shake_detect_thread is not None and self._shake_detect_thread.isRunning():
+            self._shake_detect_thread.wait(2000)
         if self._export_thread is not None and self._export_thread.isRunning():
             self._export_thread.cancel()
             self._export_thread.wait(3000)

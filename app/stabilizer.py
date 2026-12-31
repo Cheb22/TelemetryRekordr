@@ -51,13 +51,25 @@ STABILIZATION_PRESETS: Dict[str, StabilizationPreset] = {
         sharpen=False,
         engine="vidstab",
     ),
+    "cycling_road": StabilizationPreset(
+        id="cycling_road",
+        name="Cycling Road (Smooth 30)",
+        description="Recommended for road cycling: vidstabdetect shakiness=7, Gaussian smoothing=30, adaptive zoom=5%",
+        shakiness=7,
+        accuracy=15,
+        smoothing=30,
+        zoom=5,
+        optzoom=2,
+        sharpen=True,
+        engine="vidstab",
+    ),
     "gentle": StabilizationPreset(
         id="gentle",
         name="Gentle (Max FOV)",
-        description="Smooths road buzz while keeping maximum wide-angle field of view",
+        description="Smooths light road buzz while keeping maximum wide-angle field of view",
         shakiness=5,
-        accuracy=10,
-        smoothing=12,
+        accuracy=12,
+        smoothing=15,
         zoom=0,
         optzoom=1,
         sharpen=False,
@@ -69,16 +81,16 @@ STABILIZATION_PRESETS: Dict[str, StabilizationPreset] = {
         description="GoPro-like adaptive 2-pass stabilization with dynamic zoom & crispness",
         shakiness=8,
         accuracy=12,
-        smoothing=22,
-        zoom=4,
+        smoothing=24,
+        zoom=5,
         optzoom=2,
         sharpen=True,
         engine="vidstab",
     ),
     "boost": StabilizationPreset(
         id="boost",
-        name="HyperSmooth Boost",
-        description="Heavy stabilization for rough gravel, MTB, or shaky handlebar mounts",
+        name="Gravel / MTB Boost",
+        description="Heavy stabilization for rough tarmac, gravel, cobbles, or shaky handlebar mounts",
         shakiness=10,
         accuracy=15,
         smoothing=36,
@@ -241,10 +253,13 @@ def build_vidstab_detect_command(
     escaped_trf = escape_ffmpeg_filter_path(trf_path)
     dur = max(0.1, out_point - in_point)
     hwaccel_on = settings.use_hevc_hwaccel if use_hwaccel is None else bool(use_hwaccel)
-    # Use -ss/-t before -i so Pass 1 matches the trimmed span quickly
+    # Use -ss/-t before -i so Pass 1 matches the trimmed span quickly;
+    # stepsize=6 + mincontrast=0.25 improves feature tracking on tarmac & cycling roads.
     vf = (
         f"vidstabdetect=shakiness={settings.shakiness}"
         f":accuracy={settings.accuracy}"
+        f":stepsize=6"
+        f":mincontrast=0.25"
         f":result='{escaped_trf}'"
     )
     cmd = [
@@ -291,13 +306,14 @@ def build_stabilize_video_filter(
         parts.append(
             f"vidstabtransform=input='{escaped}'"
             f":smoothing={settings.smoothing}"
+            f":optalgo=gauss"
             f":zoom={settings.zoom}"
             f":optzoom={settings.optzoom}"
             f":interpol=bicubic"
         )
     else:
-        # Built-in 1-pass deshake fallback
-        rx = min(64, max(16, settings.shakiness * 6))
+        # Built-in 1-pass deshake fallback (FFmpeg deshake requires rx/ry to be multiples of 16 in 16..64)
+        rx = max(16, min(64, ((settings.shakiness * 6 + 8) // 16) * 16))
         ry = rx
         parts.append(f"deshake=rx={rx}:ry={ry}:edge=mirror")
         if settings.zoom > 0:
@@ -308,6 +324,160 @@ def build_stabilize_video_filter(
         parts.append("unsharp=5:5:0.75:3:3:0.35")
 
     return ",".join(parts)
+
+
+@dataclass(frozen=True)
+class ShakeReport:
+    """Measured camera vibration/shakiness summary from a vidstab `.trf` file."""
+
+    frames_analyzed: int
+    mean_jitter_px: float
+    peak_jitter_px: float
+    severity: str  # "Low", "Moderate", "High", "Very High"
+    recommended_preset: str
+    recommended_shakiness: int
+    recommended_smoothing: int
+    recommended_zoom: int
+    summary: str
+
+
+_LM_RE = re.compile(r"\(LM\s+(-?\d+)\s+(-?\d+)\s+")
+
+
+def analyze_trf_shakiness(trf_path: str | Path, reference_width: int = 1920) -> ShakeReport:
+    """Parse motion vectors from a vidstab `.trf` file and measure high-frequency camera shake.
+
+    Computes the median frame-to-frame (dx, dy) displacement per frame and measures
+    high-frequency jitter (deviation from a 3-frame rolling trend) so steady forward
+    cycling motion or gentle cornering is separated from handlebar buzz and bumps.
+    """
+    p = Path(trf_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Transform file not found: {p}")
+
+    frame_vecs: List[Tuple[float, float]] = []
+    with p.open("r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            if not line.startswith("Frame "):
+                continue
+            matches = _LM_RE.findall(line)
+            if not matches:
+                continue
+            dxs = sorted(int(m[0]) for m in matches)
+            dys = sorted(int(m[1]) for m in matches)
+            mid = len(dxs) // 2
+            frame_vecs.append((float(dxs[mid]), float(dys[mid])))
+
+    if len(frame_vecs) < 3:
+        return ShakeReport(
+            frames_analyzed=len(frame_vecs),
+            mean_jitter_px=0.0,
+            peak_jitter_px=0.0,
+            severity="Moderate",
+            recommended_preset="cycling_road",
+            recommended_shakiness=7,
+            recommended_smoothing=30,
+            recommended_zoom=5,
+            summary="Default cycling profile suggested (shakiness=7, smoothing=30, zoom=5%)",
+        )
+
+    # Normalize pixel jitter to 1080p equivalent so 640p sample scans and 4K scans compare evenly
+    scale_to_1080 = 1920.0 / float(max(320, reference_width))
+    jitters: List[float] = []
+    for i in range(1, len(frame_vecs) - 1):
+        # High-pass acceleration: compare current frame vector against neighbor average
+        avg_dx = 0.5 * (frame_vecs[i - 1][0] + frame_vecs[i + 1][0])
+        avg_dy = 0.5 * (frame_vecs[i - 1][1] + frame_vecs[i + 1][1])
+        ddx = frame_vecs[i][0] - avg_dx
+        ddy = frame_vecs[i][1] - avg_dy
+        jit = ((ddx * ddx + ddy * ddy) ** 0.5) * scale_to_1080
+        jitters.append(jit)
+
+    jitters_sorted = sorted(jitters)
+    mean_j = sum(jitters) / float(len(jitters))
+    p95_j = jitters_sorted[min(len(jitters_sorted) - 1, int(len(jitters_sorted) * 0.95))]
+
+    if mean_j < 1.8 and p95_j < 5.0:
+        sev, preset, sh, sm, zm = "Low (Smooth Tarmac)", "gentle", 5, 18, 2
+    elif mean_j < 4.5 and p95_j < 12.0:
+        sev, preset, sh, sm, zm = "Moderate (Road Buzz)", "cycling_road", 7, 30, 5
+    elif mean_j < 9.0 and p95_j < 22.0:
+        sev, preset, sh, sm, zm = "High (Rough Tarmac / Bumps)", "hypersmooth", 8, 32, 6
+    else:
+        sev, preset, sh, sm, zm = "Very High (Gravel / MTB Shock)", "boost", 10, 36, 8
+
+    summary = (
+        f"Detected {sev} — avg {mean_j:.1f}px / peak {p95_j:.1f}px jitter. "
+        f"Recommended: shakiness={sh}, smoothing={sm}, zoom={zm}%"
+    )
+    return ShakeReport(
+        frames_analyzed=len(frame_vecs),
+        mean_jitter_px=round(mean_j, 2),
+        peak_jitter_px=round(p95_j, 2),
+        severity=sev,
+        recommended_preset=preset,
+        recommended_shakiness=sh,
+        recommended_smoothing=sm,
+        recommended_zoom=zm,
+        summary=summary,
+    )
+
+
+def detect_clip_shakiness(
+    source_path: str | Path,
+    sample_start_s: float = 0.0,
+    sample_duration_s: float = 6.0,
+    use_hwaccel: bool = True,
+    ffmpeg_bin: Optional[str] = None,
+    cache_dir: Optional[Path] = None,
+) -> ShakeReport:
+    """Fast (~1-2s) shakiness scan on a 640p sample span to auto-tune cycling stabilization."""
+    target_dir = cache_dir or get_stabilize_cache_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    tmp_trf = target_dir / f"shake_probe_{os.getpid()}_{int(time.monotonic() * 1000)}.trf"
+    escaped = escape_ffmpeg_filter_path(tmp_trf)
+    dur = max(1.0, min(8.0, float(sample_duration_s)))
+    vf = (
+        f"scale=640:-2,format=yuv420p,"
+        f"vidstabdetect=shakiness=8:accuracy=10:stepsize=6:mincontrast=0.25:result='{escaped}'"
+    )
+
+    attempts = [True, False] if use_hwaccel else [False]
+    try:
+        for hw in attempts:
+            tmp_trf.unlink(missing_ok=True)
+            cmd = [ffmpeg_bin or get_ffmpeg_path(), "-y", "-hide_banner", "-loglevel", "error"]
+            if hw:
+                cmd.extend(["-hwaccel", "auto"])
+            cmd.extend(
+                [
+                    "-ss",
+                    f"{max(0.0, sample_start_s):.3f}",
+                    "-t",
+                    f"{dur:.3f}",
+                    "-i",
+                    str(source_path),
+                    "-an",
+                    "-vf",
+                    vf,
+                    "-f",
+                    "null",
+                    "-" if os.name != "nt" else "NUL",
+                ]
+            )
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+                **_no_window_kwargs(),
+            )
+            if proc.returncode == 0 and tmp_trf.is_file() and tmp_trf.stat().st_size > 32:
+                return analyze_trf_shakiness(tmp_trf, reference_width=640)
+        raise RuntimeError("Could not measure clip shakiness with vidstabdetect.")
+    finally:
+        tmp_trf.unlink(missing_ok=True)
 
 
 def _run_vidstab_pass1_once(
