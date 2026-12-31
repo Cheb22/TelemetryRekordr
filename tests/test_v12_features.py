@@ -534,3 +534,36 @@ def test_gyroflow_cli_presets_command_progress_and_export_preview_cache(qapp, tm
     assert win.inspector._vidstab_controls.isHidden()
     assert "Gyroflow" in win.inspector._btn_stab_analyze.text()
     win.close()
+
+
+def test_binary_trf_shakiness_parsing(tmp_path: Path):
+    """Verify analyze_trf_shakiness handles libvidstab binary TRF1 files (Windows FFmpeg default)."""
+    import struct
+    from app.stabilizer import analyze_trf_shakiness
+
+    def _write_binary_trf(path: Path, frame_dx_dy: list[tuple[int, int]]) -> None:
+        buf = bytearray(b"TRF1")
+        buf += struct.pack("<iiid", 15, 7, 6, 0.25)
+        # Frame 1 typically has 0 localmotions
+        buf += struct.pack("<ii", 1, 0)
+        for idx, (dx, dy) in enumerate(frame_dx_dy, start=2):
+            buf += struct.pack("<ii", idx, 2)
+            buf += struct.pack("<hhhhhdd", dx, dy, 100, 100, 16, 0.5, 1.0)
+            buf += struct.pack("<hhhhhdd", dx, dy, 200, 200, 16, 0.5, 1.0)
+        path.write_bytes(bytes(buf))
+
+    calm_trf = tmp_path / "calm_bin.trf"
+    _write_binary_trf(calm_trf, [(0, 0) for _ in range(25)])
+    calm_rep = analyze_trf_shakiness(calm_trf, reference_width=640)
+    assert calm_rep.frames_analyzed == 25
+    assert calm_rep.recommended_preset == "gentle"
+    assert calm_rep.mean_jitter_px == 0.0
+
+    shaky_trf = tmp_path / "shaky_bin.trf"
+    _write_binary_trf(shaky_trf, [(14 if i % 2 == 0 else -14, 10 if i % 2 == 0 else -10) for i in range(25)])
+    shaky_rep = analyze_trf_shakiness(shaky_trf, reference_width=640)
+    assert shaky_rep.frames_analyzed == 25
+    assert shaky_rep.recommended_preset == "boost"
+    assert shaky_rep.recommended_shakiness == 10
+    assert shaky_rep.mean_jitter_px > 20.0
+

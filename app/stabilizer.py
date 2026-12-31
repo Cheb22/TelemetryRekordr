@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import struct
 import subprocess
 import time
 from dataclasses import dataclass
@@ -424,10 +425,66 @@ class ShakeReport:
 
 
 _LM_RE = re.compile(r"\(LM\s+(-?\d+)\s+(-?\d+)\s+")
+_BIN_TRF_HEADER_SIZE = struct.calcsize("<iiid")  # accuracy, shakiness, stepSize, contrastThreshold
+_BIN_TRF_FRAME_STRUCT = struct.Struct("<ii")  # frameNum, localmotion count
+_BIN_TRF_LM_SIZE = struct.calcsize("<hhhhhdd")  # vx, vy, fx, fy, fsize, contrast, match (26 bytes)
+_BIN_TRF_XY_STRUCT = struct.Struct("<hh")
+
+
+def _parse_trf_frame_vectors(raw: bytes) -> List[Tuple[float, float]]:
+    """Extract per-frame median (dx, dy) motion vectors from binary (`TRF1`) or ASCII (`VID.STAB`) `.trf` data."""
+    frame_vecs: List[Tuple[float, float]] = []
+    if raw.startswith(b"TRF"):
+        # Binary libvidstab serialization (default in FFmpeg / libvidstab 1.1.1+ on Windows):
+        # "TRF<version_digits>" + <int32 accuracy, int32 shakiness, int32 stepSize, float64 contrast>
+        # followed by frames: <int32 frameNum, int32 lm_count> + lm_count * <int16 vx, vy, fx, fy, fsize, f64 c, f64 m>
+        offset = 3
+        limit = min(len(raw), 6)
+        while offset < limit and 48 <= raw[offset] <= 57:
+            offset += 1
+        offset += _BIN_TRF_HEADER_SIZE
+        total_len = len(raw)
+        while offset + _BIN_TRF_FRAME_STRUCT.size <= total_len:
+            _frame_num, lm_count = _BIN_TRF_FRAME_STRUCT.unpack_from(raw, offset)
+            offset += _BIN_TRF_FRAME_STRUCT.size
+            if lm_count < 0 or lm_count > (1 << 20):
+                break
+            lm_bytes = lm_count * _BIN_TRF_LM_SIZE
+            if offset + lm_bytes > total_len:
+                break
+            if lm_count > 0:
+                dxs: List[int] = []
+                dys: List[int] = []
+                pos = offset
+                for _ in range(lm_count):
+                    dx, dy = _BIN_TRF_XY_STRUCT.unpack_from(raw, pos)
+                    dxs.append(dx)
+                    dys.append(dy)
+                    pos += _BIN_TRF_LM_SIZE
+                dxs.sort()
+                dys.sort()
+                mid = lm_count // 2
+                frame_vecs.append((float(dxs[mid]), float(dys[mid])))
+            offset += lm_bytes
+        return frame_vecs
+
+    # ASCII VID.STAB format
+    text = raw.decode("utf-8", errors="ignore")
+    for line in text.splitlines():
+        if not line.startswith("Frame "):
+            continue
+        matches = _LM_RE.findall(line)
+        if not matches:
+            continue
+        dxs = sorted(int(m[0]) for m in matches)
+        dys = sorted(int(m[1]) for m in matches)
+        mid = len(dxs) // 2
+        frame_vecs.append((float(dxs[mid]), float(dys[mid])))
+    return frame_vecs
 
 
 def analyze_trf_shakiness(trf_path: str | Path, reference_width: int = 1920) -> ShakeReport:
-    """Parse motion vectors from a vidstab `.trf` file and measure high-frequency camera shake.
+    """Parse motion vectors from a vidstab `.trf` file (ASCII or binary) and measure high-frequency camera shake.
 
     Computes the median frame-to-frame (dx, dy) displacement per frame and measures
     high-frequency jitter (deviation from a 3-frame rolling trend) so steady forward
@@ -437,18 +494,7 @@ def analyze_trf_shakiness(trf_path: str | Path, reference_width: int = 1920) -> 
     if not p.is_file():
         raise FileNotFoundError(f"Transform file not found: {p}")
 
-    frame_vecs: List[Tuple[float, float]] = []
-    with p.open("r", encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
-            if not line.startswith("Frame "):
-                continue
-            matches = _LM_RE.findall(line)
-            if not matches:
-                continue
-            dxs = sorted(int(m[0]) for m in matches)
-            dys = sorted(int(m[1]) for m in matches)
-            mid = len(dxs) // 2
-            frame_vecs.append((float(dxs[mid]), float(dys[mid])))
+    frame_vecs = _parse_trf_frame_vectors(p.read_bytes())
 
     if len(frame_vecs) < 3:
         return ShakeReport(
