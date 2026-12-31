@@ -1,6 +1,7 @@
-"""Unit and live FFmpeg integration tests for v1.2 features:
-- GoPro-like 2-pass vidstab & 1-pass deshake stabilization + Workflow tab
-- Compact default gauge sizes + 5 VIRB-like overlay presets (all-white, stripped back, etc.)
+"""Unit and live FFmpeg integration tests for v1.2 / v1.3 features:
+- GoPro-like 2-pass vidstab & 1-pass deshake stabilization with default HEVC hwaccel
+- HEVC hardware encoder prioritization
+- Compact default gauge sizes + 5 Antigravity & minimal overlay presets
 - Full-screen toggleable preview
 - MP3 audio track import & mixing with GoPro camera audio
 """
@@ -28,11 +29,18 @@ from app.stabilizer import (
 )
 from app.timeline import AudioTrack, Timeline
 from app.ui.main_window import MainWindow
-from app.video_probe import MediaInfo, probe_audio, probe_video
+from app.video_probe import (
+    MediaInfo,
+    parse_encoders_output,
+    preferred_hevc_encoder,
+    probe_audio,
+    probe_video,
+)
 
 
-def test_compact_default_metric_sizes_and_virb_style_presets(qapp):
+def test_compact_default_metric_sizes_and_style_presets(qapp):
     l16 = GaugeLayout.default_16_9()
+    assert l16.theme == "antigravity"
     # Compact metrics leave generous video area (much smaller than original 0.17 height)
     assert l16.gauges["speed"].height <= 0.12
     assert l16.gauges["power"].width <= 0.115
@@ -45,7 +53,7 @@ def test_compact_default_metric_sizes_and_virb_style_presets(qapp):
     visible_kinds = {g.kind for g in l16.visible_gauges()}
     assert visible_kinds == STRIPPED_BACK_GAUGES
 
-    # VIRB All-White renders cleanly with transparent (boxless) card corners
+    # All-White Minimal & Stripped Back render cleanly with transparent (boxless) card corners
     base_ts = 1_700_000_000.0
     series = TelemetrySeries(
         [
@@ -73,13 +81,13 @@ def test_compact_default_metric_sizes_and_virb_style_presets(qapp):
         assert not tile.isNull()
         # Interior background pixel (away from text & rounded corners) is transparent in boxless themes
         bg_alpha = tile.pixelColor(145, 18).alpha()
-        if theme_id in ("virb_white", "stripped_back"):
+        if theme_id in ("pure_white", "stripped_back"):
             assert bg_alpha == 0
         else:
             assert bg_alpha > 100
 
 
-def test_stabilization_presets_and_filter_building(tmp_path: Path):
+def test_stabilization_presets_hevc_hwaccel_and_filter_building(tmp_path: Path):
     has_vs, has_ds = parse_stabilization_filters(
         " ... vidstabdetect V->V\n ... vidstabtransform V->V\n ... deshake V->V\n"
     )
@@ -91,12 +99,21 @@ def test_stabilization_presets_and_filter_building(tmp_path: Path):
     assert stab.engine == "vidstab"
     assert stab.optzoom == 2
     assert stab.sharpen is True
+    assert stab.use_hevc_hwaccel is True
 
     trf = tmp_path / "stab_clip.trf"
     cmd1 = build_vidstab_detect_command("ride.mp4", 5.0, 20.0, trf, stab, ffmpeg_bin="ffmpeg")
+    assert "-hwaccel" in cmd1 and cmd1[cmd1.index("-hwaccel") + 1] == "auto"
+    assert cmd1.index("-hwaccel") < cmd1.index("-i")
     assert "-ss" in cmd1 and "-t" in cmd1
     vf1 = cmd1[cmd1.index("-vf") + 1]
     assert "vidstabdetect=" in vf1 and "shakiness=8" in vf1
+
+    # Can disable hwaccel explicitly for CPU fallback
+    cmd1_cpu = build_vidstab_detect_command(
+        "ride.mp4", 5.0, 20.0, trf, stab, ffmpeg_bin="ffmpeg", use_hwaccel=False
+    )
+    assert "-hwaccel" not in cmd1_cpu
 
     flt2 = build_stabilize_video_filter(stab, trf_path=trf)
     assert "vidstabtransform=" in flt2
@@ -107,6 +124,42 @@ def test_stabilization_presets_and_filter_building(tmp_path: Path):
     stab_fast.apply_preset("deshake_fast")
     flt_fast = build_stabilize_video_filter(stab_fast)
     assert "deshake=" in flt_fast
+
+
+def test_hevc_encoder_priority_and_inspector_default(qapp):
+    sample_stdout = """
+ Encoders:
+ V..... = Video
+ ------
+ V..... libx264              libx264 H.264
+ V..... libx265              libx265 HEVC
+ V....D h264_nvenc           NVIDIA NVENC H.264
+ V....D hevc_nvenc           NVIDIA NVENC HEVC
+ V..... h264_qsv             Intel QSV H.264
+ V..... hevc_qsv             Intel QSV HEVC
+"""
+    detected = parse_encoders_output(sample_stdout)
+    names = [e.name for e in detected]
+    # HEVC hardware encoders must come first before H.264 hardware encoders
+    assert names[:2] == ["hevc_nvenc", "hevc_qsv"]
+    assert preferred_hevc_encoder(detected) == "hevc_nvenc"
+
+    win = MainWindow()
+    win.inspector.set_available_encoders(detected)
+    assert win.inspector.current_export_settings().encoder_name == "hevc_nvenc"
+    win.close()
+
+
+def test_no_direct_legacy_brand_references_in_repo():
+    root = Path(__file__).resolve().parent.parent
+    forbidden = "v" + "i" + "r" + "b"
+    targets = list((root / "app").rglob("*.py")) + [root / "README.md"]
+    hits = []
+    for path in targets:
+        text = path.read_text(encoding="utf-8", errors="ignore").lower()
+        if forbidden in text:
+            hits.append(str(path.relative_to(root)))
+    assert hits == [], f"Unexpected references found in: {hits}"
 
 
 def test_mp3_audio_mix_command_and_project_roundtrip(tmp_path: Path):
@@ -143,12 +196,13 @@ def test_mp3_audio_mix_command_and_project_roundtrip(tmp_path: Path):
     # Round-trip project with stabilization, theme, and audio track
     proj = StudioProject(timeline=tl)
     proj.stabilization.apply_preset("boost")
-    proj.layout_16_9.apply_style_preset("virb_white")
-    saved = proj.save(tmp_path / "v12.tstudio")
+    proj.layout_16_9.apply_style_preset("pure_white")
+    saved = proj.save(tmp_path / "v13.tstudio")
     loaded = StudioProject.load(saved)
     assert loaded.stabilization.enabled is True
     assert loaded.stabilization.preset == "boost"
-    assert loaded.layout_16_9.theme == "virb_white"
+    assert loaded.stabilization.use_hevc_hwaccel is True
+    assert loaded.layout_16_9.theme == "pure_white"
     assert loaded.timeline.gopro_audio_volume == pytest.approx(0.75)
     assert loaded.timeline.audio_track is not None
     assert loaded.timeline.audio_track.source_path == "soundtrack.mp3"
@@ -234,7 +288,7 @@ def test_live_2pass_stabilization_and_mp3_mix_export(qapp, tmp_path: Path):
     stab.apply_preset("hypersmooth")
 
     layout = GaugeLayout.default_16_9()
-    layout.apply_style_preset("virb_white")
+    layout.apply_style_preset("pure_white")
 
     out_mp4 = tmp_path / "stabilized_mixed.mp4"
     settings = ExportSettings(

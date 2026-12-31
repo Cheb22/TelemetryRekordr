@@ -115,6 +115,7 @@ class StabilizationSettings:
     optzoom: int = 2
     sharpen: bool = True
     engine: str = "vidstab"  # "vidstab" (2-pass) or "deshake" (1-pass)
+    use_hevc_hwaccel: bool = True  # Use -hwaccel auto for fast HEVC/4K Pass 1 analysis
 
     def apply_preset(self, preset_id: str) -> None:
         p = STABILIZATION_PRESETS.get(preset_id)
@@ -141,6 +142,7 @@ class StabilizationSettings:
             "optzoom": self.optzoom,
             "sharpen": self.sharpen,
             "engine": self.engine,
+            "use_hevc_hwaccel": self.use_hevc_hwaccel,
         }
 
     @classmethod
@@ -155,6 +157,7 @@ class StabilizationSettings:
             optzoom=max(0, min(2, int(data.get("optzoom", 2)))),
             sharpen=bool(data.get("sharpen", True)),
             engine=str(data.get("engine", "vidstab")),
+            use_hevc_hwaccel=bool(data.get("use_hevc_hwaccel", True)),
         )
 
 
@@ -228,17 +231,23 @@ def build_vidstab_detect_command(
     trf_path: Path,
     settings: StabilizationSettings,
     ffmpeg_bin: Optional[str] = None,
+    use_hwaccel: Optional[bool] = None,
 ) -> List[str]:
-    """Build Pass 1 `vidstabdetect` command line analyzing motion vectors into `trf_path`."""
+    """Build Pass 1 `vidstabdetect` command line analyzing motion vectors into `trf_path`.
+
+    Uses hardware HEVC/H.264 decoding (`-hwaccel auto`) by default so 4K GoPro HEVC
+    clips analyze dramatically faster on GPU-equipped machines.
+    """
     escaped_trf = escape_ffmpeg_filter_path(trf_path)
     dur = max(0.1, out_point - in_point)
+    hwaccel_on = settings.use_hevc_hwaccel if use_hwaccel is None else bool(use_hwaccel)
     # Use -ss/-t before -i so Pass 1 matches the trimmed span quickly
     vf = (
         f"vidstabdetect=shakiness={settings.shakiness}"
         f":accuracy={settings.accuracy}"
         f":result='{escaped_trf}'"
     )
-    return [
+    cmd = [
         ffmpeg_bin or get_ffmpeg_path(),
         "-y",
         "-hide_banner",
@@ -246,19 +255,26 @@ def build_vidstab_detect_command(
         "pipe:2",
         "-stats_period",
         "0.25",
-        "-ss",
-        f"{max(0.0, in_point):.4f}",
-        "-t",
-        f"{dur:.4f}",
-        "-i",
-        str(source_path),
-        "-an",
-        "-vf",
-        vf,
-        "-f",
-        "null",
-        "-" if os.name != "nt" else "NUL",
     ]
+    if hwaccel_on:
+        cmd.extend(["-hwaccel", "auto"])
+    cmd.extend(
+        [
+            "-ss",
+            f"{max(0.0, in_point):.4f}",
+            "-t",
+            f"{dur:.4f}",
+            "-i",
+            str(source_path),
+            "-an",
+            "-vf",
+            vf,
+            "-f",
+            "null",
+            "-" if os.name != "nt" else "NUL",
+        ]
+    )
+    return cmd
 
 
 def build_stabilize_video_filter(
@@ -294,41 +310,14 @@ def build_stabilize_video_filter(
     return ",".join(parts)
 
 
-def analyze_clip_stabilization(
-    source_path: str | Path,
-    in_point: float,
-    out_point: float,
-    settings: StabilizationSettings,
-    cache_dir: Optional[Path] = None,
-    ffmpeg_bin: Optional[str] = None,
+def _run_vidstab_pass1_once(
+    cmd: List[str],
+    dur: float,
+    tmp_trf: Path,
     progress_cb: Optional[Callable[[float], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
-) -> Path:
-    """Run Pass 1 motion analysis for a clip (reusing valid cached `.trf` when available)."""
-    trf_path = get_trf_cache_path(source_path, in_point, out_point, settings, cache_dir=cache_dir)
-    if trf_path.is_file() and trf_path.stat().st_size > 64:
-        if progress_cb is not None:
-            progress_cb(1.0)
-        return trf_path
-
-    tmp_trf = trf_path.with_suffix(".trf.tmp")
-    if tmp_trf.exists():
-        try:
-            tmp_trf.unlink()
-        except OSError:
-            pass
-
-    cmd = build_vidstab_detect_command(
-        source_path=source_path,
-        in_point=in_point,
-        out_point=out_point,
-        trf_path=tmp_trf,
-        settings=settings,
-        ffmpeg_bin=ffmpeg_bin,
-    )
-    dur = max(0.1, out_point - in_point)
-    logger.info("Running stabilization pass 1 for %s: %s", Path(source_path).name, " ".join(cmd))
-
+) -> Tuple[int, str]:
+    """Execute one Pass 1 vidstabdetect attempt and return (returncode, stderr_text)."""
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -385,18 +374,78 @@ def analyze_clip_stabilization(
     finally:
         rc = proc.wait()
 
-    if cancel_check is not None and cancel_check():
-        if tmp_trf.exists():
-            tmp_trf.unlink(missing_ok=True)
-        raise RuntimeError("Stabilization analysis cancelled.")
+    return rc, "\n".join(stderr_lines)
 
-    if rc != 0 or not tmp_trf.is_file() or tmp_trf.stat().st_size == 0:
-        err_text = "\n".join(stderr_lines)
-        log_ffmpeg_failure(cmd, rc, err_text, context="vidstabdetect pass 1 failed")
+
+def analyze_clip_stabilization(
+    source_path: str | Path,
+    in_point: float,
+    out_point: float,
+    settings: StabilizationSettings,
+    cache_dir: Optional[Path] = None,
+    ffmpeg_bin: Optional[str] = None,
+    progress_cb: Optional[Callable[[float], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> Path:
+    """Run Pass 1 motion analysis for a clip (reusing valid cached `.trf` when available).
+
+    Defaults to hardware-accelerated HEVC decoding (`-hwaccel auto`) and transparently
+    retries on CPU decode if the GPU decoder fails on an unsupported driver/clip.
+    """
+    trf_path = get_trf_cache_path(source_path, in_point, out_point, settings, cache_dir=cache_dir)
+    if trf_path.is_file() and trf_path.stat().st_size > 64:
+        if progress_cb is not None:
+            progress_cb(1.0)
+        return trf_path
+
+    tmp_trf = trf_path.with_suffix(".trf.tmp")
+    dur = max(0.1, out_point - in_point)
+
+    attempts = [True, False] if settings.use_hevc_hwaccel else [False]
+    last_cmd: List[str] = []
+    last_rc = 1
+    last_err = ""
+
+    for attempt_hwaccel in attempts:
         tmp_trf.unlink(missing_ok=True)
-        raise RuntimeError(f"Stabilization motion analysis failed (exit {rc}): {err_text[-300:]}")
+        cmd = build_vidstab_detect_command(
+            source_path=source_path,
+            in_point=in_point,
+            out_point=out_point,
+            trf_path=tmp_trf,
+            settings=settings,
+            ffmpeg_bin=ffmpeg_bin,
+            use_hwaccel=attempt_hwaccel,
+        )
+        last_cmd = cmd
+        mode_tag = "HEVC hwaccel" if attempt_hwaccel else "CPU decode"
+        logger.info("Running stabilization pass 1 (%s) for %s: %s", mode_tag, Path(source_path).name, " ".join(cmd))
 
-    tmp_trf.replace(trf_path)
-    if progress_cb is not None:
-        progress_cb(1.0)
-    return trf_path
+        rc, err_text = _run_vidstab_pass1_once(
+            cmd=cmd,
+            dur=dur,
+            tmp_trf=tmp_trf,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
+        last_rc, last_err = rc, err_text
+
+        if cancel_check is not None and cancel_check():
+            tmp_trf.unlink(missing_ok=True)
+            raise RuntimeError("Stabilization analysis cancelled.")
+
+        if rc == 0 and tmp_trf.is_file() and tmp_trf.stat().st_size > 0:
+            tmp_trf.replace(trf_path)
+            if progress_cb is not None:
+                progress_cb(1.0)
+            return trf_path
+
+        if attempt_hwaccel:
+            logger.warning(
+                "Stabilization Pass 1 with hardware HEVC decode failed (exit %d); retrying with CPU decode.",
+                rc,
+            )
+
+    log_ffmpeg_failure(last_cmd, last_rc, last_err, context="vidstabdetect pass 1 failed")
+    tmp_trf.unlink(missing_ok=True)
+    raise RuntimeError(f"Stabilization motion analysis failed (exit {last_rc}): {last_err[-300:]}")

@@ -680,8 +680,9 @@ class MainWindow(QMainWindow):
             )
         else:
             preset_name = STABILIZATION_PRESETS.get(stab.preset).name if stab.preset in STABILIZATION_PRESETS else stab.preset
+            hw_note = " (HEVC hwaccel)" if stab.use_hevc_hwaccel else " (CPU decode)"
             self.inspector.set_stabilization_status(
-                f"{preset_name} enabled — click 'Analyze Clips Now' or it will auto-analyze during export."
+                f"{preset_name}{hw_note} enabled — click 'Analyze Clips (HEVC)' or it will auto-analyze during export."
             )
         self._refresh_workflow_checklist()
 

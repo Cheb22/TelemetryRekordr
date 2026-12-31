@@ -35,7 +35,7 @@ from app.paths import get_luts_dir, get_user_presets_dir
 from app.stabilizer import STABILIZATION_PRESETS, StabilizationSettings
 from app.timeline import AudioTrack
 from app.ui.sync_map_widget import SyncMapWidget
-from app.video_probe import EncoderProfile
+from app.video_probe import EncoderProfile, preferred_hevc_encoder
 
 
 class InspectorPanel(QTabWidget):
@@ -93,9 +93,10 @@ class InspectorPanel(QTabWidget):
         self._export_mode: str = "16:9"
         self._syncing = False
         self._encoders: List[EncoderProfile] = []
+        self._encoders_probed: bool = False
 
-        self.setMinimumWidth(345)
-        self.setMaximumWidth(455)
+        self.setMinimumWidth(355)
+        self.setMaximumWidth(465)
 
         self._gauge_checkboxes: Dict[str, QCheckBox] = {}
         self._theme_buttons: Dict[str, QPushButton] = {}
@@ -130,32 +131,32 @@ class InspectorPanel(QTabWidget):
     def _build_workflow_tab(self) -> QWidget:
         page = QWidget()
         vbox = QVBoxLayout(page)
-        vbox.setContentsMargins(10, 10, 10, 10)
-        vbox.setSpacing(10)
+        vbox.setContentsMargins(12, 12, 12, 12)
+        vbox.setSpacing(12)
 
         # Guided GoPro Hero Checklist
         grp_steps = QGroupBox("GoPro Hero Guided Workflow")
         steps_v = QVBoxLayout(grp_steps)
-        steps_v.setSpacing(6)
+        steps_v.setSpacing(7)
 
         self._wf_labels: Dict[str, QLabel] = {}
         step_defs = [
             ("clips", "1. Import GoPro Footage", "Import…", lambda: self.import_videos_requested.emit()),
             ("stab", "2. Stabilize Footage", "Auto-Smooth", lambda: self._on_stab_preset_clicked("hypersmooth")),
             ("fit", "3. Sync .fit Telemetry", "Sync Tab →", lambda: self.setCurrentIndex(1)),
-            ("style", "4. VIRB Style & Grade", "Colour Tab →", lambda: self.setCurrentIndex(2)),
+            ("style", "4. Overlay Style & Grade", "Colour Tab →", lambda: self.setCurrentIndex(2)),
             ("music", "5. Mix MP3 Background Audio", "Add MP3…", lambda: self.music_import_requested.emit()),
-            ("export", "6. Export Video", "Export Tab →", lambda: self.setCurrentIndex(3)),
+            ("export", "6. Export Video (HEVC)", "Export Tab →", lambda: self.setCurrentIndex(3)),
         ]
         for key, title, btn_txt, callback in step_defs:
             row = QHBoxLayout()
-            row.setSpacing(6)
+            row.setSpacing(8)
             lbl = QLabel(f"○  {title}")
             lbl.setStyleSheet("color: #cbd5e1; font-size: 12px;")
             row.addWidget(lbl, 1)
             btn = QPushButton(btn_txt)
-            btn.setFixedHeight(24)
-            btn.setStyleSheet("QPushButton { padding: 2px 8px; font-size: 11px; }")
+            btn.setFixedHeight(26)
+            btn.setStyleSheet("QPushButton { padding: 2px 10px; font-size: 11px; border-radius: 6px; }")
             btn.clicked.connect(callback)
             row.addWidget(btn)
             steps_v.addLayout(row)
@@ -164,25 +165,25 @@ class InspectorPanel(QTabWidget):
         vbox.addWidget(grp_steps)
 
         # GoPro-Like Image Stabilization Studio
-        grp_stab = QGroupBox("GoPro-Like Video Stabilization (HyperSmooth)")
+        grp_stab = QGroupBox("Video Stabilization (HyperSmooth)")
         stab_v = QVBoxLayout(grp_stab)
-        stab_v.setSpacing(8)
+        stab_v.setSpacing(9)
 
         hint = QLabel(
-            "Designed for GoPro Hero cameras without built-in stabilization. "
-            "Uses 2-pass optical-flow motion smoothing (vidstab) with adaptive dynamic zoom."
+            "Built for GoPro Hero footage without in-camera stabilization. "
+            "Uses 2-pass optical-flow smoothing (vidstab) with hardware HEVC decode & adaptive zoom."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
         stab_v.addWidget(hint)
 
         stab_grid = QGridLayout()
-        stab_grid.setSpacing(6)
+        stab_grid.setSpacing(7)
         accents = {
             "off": "#64748b",
             "gentle": "#38bdf8",
-            "hypersmooth": "#00d4ff",
-            "boost": "#22c55e",
+            "hypersmooth": "#818cf8",
+            "boost": "#22d3ee",
             "deshake_fast": "#f59e0b",
         }
         for idx, (sid, preset) in enumerate(STABILIZATION_PRESETS.items()):
@@ -190,7 +191,7 @@ class InspectorPanel(QTabWidget):
             btn.setCheckable(True)
             btn.setToolTip(preset.description)
             btn.setStyleSheet(
-                f"QPushButton {{ border-left: 4px solid {accents.get(sid, '#00b4d8')}; text-align: left; padding: 7px; }}"
+                f"QPushButton {{ border-left: 3px solid {accents.get(sid, '#818cf8')}; text-align: left; padding: 8px 10px; }}"
             )
             btn.clicked.connect(lambda _=False, p=sid: self._on_stab_preset_clicked(p))
             self._stab_buttons[sid] = btn
@@ -198,6 +199,7 @@ class InspectorPanel(QTabWidget):
         stab_v.addLayout(stab_grid)
 
         sform = QFormLayout()
+        sform.setSpacing(8)
         self._slider_stab_smooth = QSlider(Qt.Horizontal)
         self._slider_stab_smooth.setRange(5, 60)
         self._slider_stab_smooth.setValue(22)
@@ -215,6 +217,14 @@ class InspectorPanel(QTabWidget):
         self._lbl_stab_zoom.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self._slider_stab_zoom.valueChanged.connect(self._on_stab_sliders_changed)
         sform.addRow("Edge Crop/Zoom:", self._pair_slider(self._slider_stab_zoom, self._lbl_stab_zoom))
+
+        self._chk_stab_hevc_hwaccel = QCheckBox("Hardware HEVC decode during analysis (-hwaccel auto)")
+        self._chk_stab_hevc_hwaccel.setChecked(True)
+        self._chk_stab_hevc_hwaccel.setToolTip(
+            "Accelerates Pass 1 motion analysis on GoPro HEVC footage using GPU decode, with automatic CPU fallback"
+        )
+        self._chk_stab_hevc_hwaccel.toggled.connect(self._on_stab_sliders_changed)
+        sform.addRow("", self._chk_stab_hevc_hwaccel)
 
         self._chk_stab_sharpen = QCheckBox("Post-stabilize crispness (subtle unsharp)")
         self._chk_stab_sharpen.setChecked(True)
@@ -234,10 +244,10 @@ class InspectorPanel(QTabWidget):
         stab_v.addWidget(self._lbl_stab_status)
 
         an_row = QHBoxLayout()
-        self._btn_stab_analyze = QPushButton("Analyze Clips Now")
+        self._btn_stab_analyze = QPushButton("Analyze Clips (HEVC)")
         self._btn_stab_analyze.setProperty("accent", "true")
         self._btn_stab_analyze.setToolTip(
-            "Pre-compute Pass 1 motion vectors so stabilized preview & export start immediately"
+            "Pre-compute Pass 1 motion vectors with hardware HEVC decode so stabilized preview & export start immediately"
         )
         self._btn_stab_analyze.clicked.connect(self.stabilize_analyze_requested.emit)
         an_row.addWidget(self._btn_stab_analyze, 2)
@@ -309,16 +319,16 @@ class InspectorPanel(QTabWidget):
 
         vbox.addWidget(grp_fit)
 
-        # VIRB-Like Visual Style Presets
-        grp_style = QGroupBox("VIRB Style Presets")
+        # Visual HUD Style Presets
+        grp_style = QGroupBox("Overlay Style Presets")
         st_grid = QGridLayout(grp_style)
-        st_grid.setSpacing(6)
+        st_grid.setSpacing(7)
         for idx, (tid, tpreset) in enumerate(OVERLAY_THEMES.items()):
             btn = QPushButton(tpreset.name)
             btn.setCheckable(True)
             btn.setToolTip(tpreset.description)
             btn.setStyleSheet(
-                f"QPushButton {{ border-left: 4px solid {tpreset.accent_hex}; text-align: left; padding: 7px; }}"
+                f"QPushButton {{ border-left: 3px solid {tpreset.accent_hex}; text-align: left; padding: 8px 10px; }}"
             )
             btn.clicked.connect(lambda _=False, t=tid: self._on_theme_clicked(t))
             self._theme_buttons[tid] = btn
@@ -379,7 +389,7 @@ class InspectorPanel(QTabWidget):
         # Selected gauge opacity/scale
         sel_form = QFormLayout()
         self._lbl_selected_gauge = QLabel("Selected Gauge: Power (W)")
-        self._lbl_selected_gauge.setStyleSheet("color: #00d4ff; font-weight: 600;")
+        self._lbl_selected_gauge.setStyleSheet("color: #818cf8; font-weight: 600;")
         g_vbox.addWidget(self._lbl_selected_gauge)
 
         self._slider_gauge_scale = QSlider(Qt.Horizontal)
@@ -660,7 +670,7 @@ class InspectorPanel(QTabWidget):
         form.addRow("Preset:", self._combo_preset)
 
         self._combo_encoder = QComboBox()
-        self._combo_encoder.addItem("Probing encoders…", "libx264")
+        self._combo_encoder.addItem("Probing encoders…", "")
         self._combo_encoder.currentIndexChanged.connect(lambda _: self.export_config_changed.emit())
         form.addRow("Encoder:", self._combo_encoder)
 
@@ -765,10 +775,12 @@ class InspectorPanel(QTabWidget):
             self._lbl_stab_smooth.setText(f"{self._stabilization.smoothing} fr")
             self._slider_stab_zoom.setValue(self._stabilization.zoom)
             self._lbl_stab_zoom.setText(f"{self._stabilization.zoom}%")
+            self._chk_stab_hevc_hwaccel.setChecked(self._stabilization.use_hevc_hwaccel)
             self._chk_stab_sharpen.setChecked(self._stabilization.sharpen)
             stab_on = self._stabilization.enabled
             self._slider_stab_smooth.setEnabled(stab_on)
             self._slider_stab_zoom.setEnabled(stab_on)
+            self._chk_stab_hevc_hwaccel.setEnabled(stab_on and self._stabilization.engine == "vidstab")
             self._chk_stab_sharpen.setEnabled(stab_on)
             self._btn_stab_analyze.setEnabled(stab_on and self._stabilization.engine == "vidstab")
 
@@ -869,7 +881,7 @@ class InspectorPanel(QTabWidget):
             if lbl is None:
                 return
             icon = "✓" if done else "○"
-            color = "#22c55e" if done else "#cbd5e1"
+            color = "#34d399" if done else "#cbd5e1"
             lbl.setText(f"{icon}  {text}")
             lbl.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: {'600' if done else '400'};")
 
@@ -878,7 +890,7 @@ class InspectorPanel(QTabWidget):
         _set("fit", has_fit, "3. Sync .fit Telemetry" + (" (Loaded)" if has_fit else ""))
         _set("style", True, f"4. Overlay Style ({theme_name})")
         _set("music", bool(music_name), f"5. Music Mix ({music_name})" if music_name else "5. Mix MP3 Background Audio (Optional)")
-        _set("export", False, "6. Export Final Video")
+        _set("export", False, "6. Export Final Video (HEVC)")
 
     def set_stabilization_status(self, text: str, progress: Optional[float] = None, running: bool = False) -> None:
         self._lbl_stab_status.setText(text)
@@ -942,13 +954,35 @@ class InspectorPanel(QTabWidget):
 
     def set_available_encoders(self, encoders: List[EncoderProfile]) -> None:
         self._encoders = list(encoders)
-        prev = self._combo_encoder.currentData() or self._export.encoder_name
+        prev = str(self._combo_encoder.currentData() or "")
+        if not prev and self._encoders_probed:
+            prev = self._export.encoder_name
+        self._encoders_probed = True
+
+        self._combo_encoder.blockSignals(True)
         self._combo_encoder.clear()
         for enc in encoders:
             tag = "GPU" if enc.is_hardware else "CPU"
             self._combo_encoder.addItem(f"[{tag}] {enc.label}", enc.name)
-        idx = self._combo_encoder.findData(prev)
+        idx = self._combo_encoder.findData(prev) if prev else -1
+        # Default to index 0 (highest-priority detected HEVC hardware encoder) on first probe
         self._combo_encoder.setCurrentIndex(idx if idx >= 0 else 0)
+        self._combo_encoder.blockSignals(False)
+
+        chosen = str(self._combo_encoder.currentData() or "libx264")
+        self._export.encoder_name = chosen
+        self.export_config_changed.emit()
+
+    def prefer_hevc_encoder(self) -> Optional[str]:
+        """Select the highest-priority detected HEVC encoder if available."""
+        hevc_enc = preferred_hevc_encoder(self._encoders)
+        if not hevc_enc:
+            return None
+        idx = self._combo_encoder.findData(hevc_enc)
+        if idx >= 0 and self._combo_encoder.currentIndex() != idx:
+            self._combo_encoder.setCurrentIndex(idx)
+            self._export.encoder_name = hevc_enc
+        return hevc_enc
 
     def set_before_after_checked(self, checked: bool) -> None:
         self._btn_before_after_tab.blockSignals(True)
@@ -982,14 +1016,18 @@ class InspectorPanel(QTabWidget):
             self._lbl_stab_smooth.setText(f"{self._stabilization.smoothing} fr")
             self._slider_stab_zoom.setValue(self._stabilization.zoom)
             self._lbl_stab_zoom.setText(f"{self._stabilization.zoom}%")
+            self._chk_stab_hevc_hwaccel.setChecked(self._stabilization.use_hevc_hwaccel)
             self._chk_stab_sharpen.setChecked(self._stabilization.sharpen)
             stab_on = self._stabilization.enabled
             self._slider_stab_smooth.setEnabled(stab_on)
             self._slider_stab_zoom.setEnabled(stab_on)
+            self._chk_stab_hevc_hwaccel.setEnabled(stab_on and self._stabilization.engine == "vidstab")
             self._chk_stab_sharpen.setEnabled(stab_on)
             self._btn_stab_analyze.setEnabled(stab_on and self._stabilization.engine == "vidstab")
         finally:
             self._syncing = False
+        if self._stabilization.enabled:
+            self.prefer_hevc_encoder()
         self.stabilization_changed.emit()
 
     def _on_stab_sliders_changed(self) -> None:
@@ -999,6 +1037,7 @@ class InspectorPanel(QTabWidget):
             return
         self._stabilization.smoothing = self._slider_stab_smooth.value()
         self._stabilization.zoom = self._slider_stab_zoom.value()
+        self._stabilization.use_hevc_hwaccel = self._chk_stab_hevc_hwaccel.isChecked()
         self._stabilization.sharpen = self._chk_stab_sharpen.isChecked()
         self.stabilization_changed.emit()
 

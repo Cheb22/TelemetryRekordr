@@ -1,4 +1,4 @@
-"""Serializable telemetry gauge layout descriptors, compact defaults, and VIRB-like style presets."""
+"""Serializable telemetry gauge layout descriptors, compact defaults, and visual style presets."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ GAUGE_DISPLAY_NAMES: Dict[str, str] = {
 
 @dataclass(frozen=True)
 class OverlayStylePreset:
-    """Visual style template inspired by Garmin VIRB Edit overlays."""
+    """Visual style template for telemetry HUD overlays."""
 
     id: str
     name: str
@@ -48,16 +48,16 @@ class OverlayStylePreset:
 
 
 OVERLAY_THEMES: Dict[str, OverlayStylePreset] = {
-    "studio_dark": OverlayStylePreset(
-        id="studio_dark",
-        name="Studio Glass",
-        description="Compact translucent dark cards with FTP/HR zone accent bars",
-        accent_hex="#00b4d8",
+    "antigravity": OverlayStylePreset(
+        id="antigravity",
+        name="Antigravity Glass",
+        description="Obsidian translucent glass tiles with indigo-cyan hairline glow & dynamic FTP/HR zones",
+        accent_hex="#818cf8",
     ),
-    "virb_white": OverlayStylePreset(
-        id="virb_white",
-        name="VIRB All-White",
-        description="Classic Garmin VIRB crisp all-white text & route lines directly over video (no boxes)",
+    "pure_white": OverlayStylePreset(
+        id="pure_white",
+        name="All-White Minimal",
+        description="Crisp all-white boxless typography & route lines floated directly over footage",
         accent_hex="#f8fafc",
     ),
     "stripped_back": OverlayStylePreset(
@@ -67,11 +67,11 @@ OVERLAY_THEMES: Dict[str, OverlayStylePreset] = {
         accent_hex="#cbd5e1",
         minimal_visible_only=True,
     ),
-    "virb_bar": OverlayStylePreset(
-        id="virb_bar",
-        name="VIRB Sports Strip",
+    "telemetry_strip": OverlayStylePreset(
+        id="telemetry_strip",
+        name="Sports Strip",
         description="Tight dark frosted telemetry tiles with crisp bottom zone underlines",
-        accent_hex="#22c55e",
+        accent_hex="#22d3ee",
     ),
     "aero_neon": OverlayStylePreset(
         id="aero_neon",
@@ -156,7 +156,7 @@ class GaugeLayout:
     """Complete telemetry overlay layout, visual theme, and athlete/unit configuration."""
 
     aspect_ratio: str = "16:9"  # "16:9" or "9:16"
-    theme: str = "studio_dark"  # One of OVERLAY_THEMES
+    theme: str = "antigravity"  # One of OVERLAY_THEMES
     units: str = "metric"  # "metric" or "imperial"
     ftp_watts: int = 250
     max_hr: int = 190
@@ -168,7 +168,7 @@ class GaugeLayout:
         if self.aspect_ratio not in ("16:9", "9:16"):
             self.aspect_ratio = "16:9"
         if self.theme not in OVERLAY_THEMES:
-            self.theme = "studio_dark"
+            self.theme = "antigravity"
         if self.units not in ("metric", "imperial"):
             self.units = "metric"
         self.ftp_watts = max(50, min(1000, int(self.ftp_watts)))
@@ -193,7 +193,7 @@ class GaugeLayout:
         return cls(aspect_ratio="9:16", gauges=default_gauges_9_16())
 
     def apply_style_preset(self, preset_id: str, update_visibility: bool = True) -> None:
-        """Apply a VIRB-style visual preset, optionally streamlining visible gauges."""
+        """Apply a visual HUD preset, optionally streamlining visible gauges."""
         if preset_id not in OVERLAY_THEMES:
             raise ValueError(f"Unknown overlay theme preset: {preset_id}")
         self.theme = preset_id
@@ -236,7 +236,7 @@ class GaugeLayout:
                 merged[kind] = GaugeDescriptor.from_dict({**gdata, "kind": kind})
         return cls(
             aspect_ratio=aspect,
-            theme=str(data.get("theme", "studio_dark")),
+            theme=str(data.get("theme", "antigravity")),
             units=str(data.get("units", "metric")),
             ftp_watts=int(data.get("ftp_watts", 250)),
             max_hr=int(data.get("max_hr", 190)),

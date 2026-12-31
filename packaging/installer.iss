@@ -2,7 +2,7 @@
 ; Run after `packaging\build.ps1` has generated `dist\TelemetryStudio\`
 
 #define MyAppName "TelemetryStudio"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "TelemetryStudio"
 #define MyAppExeName "TelemetryStudio.exe"
 

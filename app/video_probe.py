@@ -126,21 +126,32 @@ class EncoderProfile:
     is_hardware: bool
 
 
-# Ordered preference for encoder discovery and UI display
+# Ordered preference for encoder discovery and UI display (HEVC hardware prioritized by default)
 KNOWN_ENCODERS: Tuple[EncoderProfile, ...] = (
-    EncoderProfile("h264_nvenc", "NVIDIA NVENC (H.264)", "h264", "nvidia", True),
     EncoderProfile("hevc_nvenc", "NVIDIA NVENC (HEVC)", "hevc", "nvidia", True),
-    EncoderProfile("h264_qsv", "Intel QuickSync (H.264)", "h264", "intel", True),
     EncoderProfile("hevc_qsv", "Intel QuickSync (HEVC)", "hevc", "intel", True),
-    EncoderProfile("h264_amf", "AMD AMF (H.264)", "h264", "amd", True),
     EncoderProfile("hevc_amf", "AMD AMF (HEVC)", "hevc", "amd", True),
-    EncoderProfile("h264_videotoolbox", "Apple VideoToolbox (H.264)", "h264", "apple", True),
     EncoderProfile("hevc_videotoolbox", "Apple VideoToolbox (HEVC)", "hevc", "apple", True),
-    EncoderProfile("libx264", "Software CPU (libx264)", "h264", "cpu", False),
-    EncoderProfile("libx265", "Software CPU (libx265)", "hevc", "cpu", False),
+    EncoderProfile("h264_nvenc", "NVIDIA NVENC (H.264)", "h264", "nvidia", True),
+    EncoderProfile("h264_qsv", "Intel QuickSync (H.264)", "h264", "intel", True),
+    EncoderProfile("h264_amf", "AMD AMF (H.264)", "h264", "amd", True),
+    EncoderProfile("h264_videotoolbox", "Apple VideoToolbox (H.264)", "h264", "apple", True),
+    EncoderProfile("libx265", "Software CPU (libx265 / HEVC)", "hevc", "cpu", False),
+    EncoderProfile("libx264", "Software CPU (libx264 / H.264)", "h264", "cpu", False),
 )
 
 _ENCODER_LOOKUP: Dict[str, EncoderProfile] = {enc.name: enc for enc in KNOWN_ENCODERS}
+
+
+def preferred_hevc_encoder(encoders: Sequence[EncoderProfile]) -> Optional[str]:
+    """Return the highest-priority detected HEVC encoder name (GPU first, then libx265)."""
+    for enc in encoders:
+        if enc.codec_family == "hevc" and enc.is_hardware:
+            return enc.name
+    for enc in encoders:
+        if enc.codec_family == "hevc":
+            return enc.name
+    return None
 
 
 def parse_fraction(raw: Optional[str], default: float = 30.0) -> float:

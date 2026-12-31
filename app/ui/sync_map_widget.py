@@ -146,9 +146,9 @@ class SyncMapCanvas(QWidget):
 
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         bg = QPainterPath()
-        bg.addRoundedRect(rect, 6.0, 6.0)
-        p.fillPath(bg, QColor("#0d1118"))
-        p.setPen(QPen(QColor("#2b3447"), 1.2))
+        bg.addRoundedRect(rect, 8.0, 8.0)
+        p.fillPath(bg, QColor("#0a0e17"))
+        p.setPen(QPen(QColor("#232e47"), 1.2))
         p.drawPath(bg)
 
         pad = 14.0
@@ -157,7 +157,7 @@ class SyncMapCanvas(QWidget):
         # Subtle coordinate grid
         p.save()
         p.setClipPath(bg)
-        grid_pen = QPen(QColor(255, 255, 255, 14), 1.0)
+        grid_pen = QPen(QColor(148, 163, 255, 16), 1.0)
         p.setPen(grid_pen)
         for i in range(1, 4):
             gx = rect.left() + (rect.width() * i) / 4.0
@@ -192,10 +192,10 @@ class SyncMapCanvas(QWidget):
         for sx, sy, _ in screen_pts[1:]:
             full_path.lineTo(sx, sy)
         p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(QColor("#475569"), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setPen(QPen(QColor("#3b4866"), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPath(full_path)
 
-        # Traveled route up to current_elapsed in bright cyan
+        # Traveled route up to current_elapsed in luminous indigo-cyan
         traveled = QPainterPath()
         started = False
         for sx, sy, el in screen_pts:
@@ -211,22 +211,22 @@ class SyncMapCanvas(QWidget):
             if started:
                 traveled.lineTo(csx, csy)
         if started:
-            p.setPen(QPen(QColor("#00b4d8"), 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            p.setPen(QPen(QColor("#38bdf8"), 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             p.drawPath(traveled)
 
-        # Start (green) & finish (red) markers
-        p.setPen(QPen(QColor("#0d1118"), 1.2))
-        p.setBrush(QColor("#22c55e"))
+        # Start (emerald) & finish (rose) markers
+        p.setPen(QPen(QColor("#0a0e17"), 1.2))
+        p.setBrush(QColor("#34d399"))
         p.drawEllipse(QPointF(screen_pts[0][0], screen_pts[0][1]), 4.5, 4.5)
-        p.setBrush(QColor("#ef4444"))
+        p.setBrush(QColor("#f43f5e"))
         p.drawEllipse(QPointF(screen_pts[-1][0], screen_pts[-1][1]), 4.5, 4.5)
 
-        # Current position glow + directional heading arrow
+        # Current position indigo glow + directional cyan heading arrow
         if cur_pos is not None:
             csx, csy = self._map_to_screen(cur_pos[0], cur_pos[1], plot, center)
             p.setPen(Qt.NoPen)
-            p.setBrush(QColor(0, 212, 255, 70))
-            p.drawEllipse(QPointF(csx, csy), 12.0, 12.0)
+            p.setBrush(QColor(99, 102, 241, 80))
+            p.drawEllipse(QPointF(csx, csy), 12.5, 12.5)
 
             p.save()
             p.translate(csx, csy)
@@ -239,16 +239,18 @@ class SyncMapCanvas(QWidget):
                     QPointF(-6.5, 7.0),
                 ]
             )
-            p.setBrush(QColor("#00e5ff"))
+            p.setBrush(QColor("#22d3ee"))
             p.setPen(QPen(QColor("#ffffff"), 1.4))
             p.drawPolygon(arrow)
             p.restore()
 
         # North compass & zoom badge
-        badge_font = QFont("Segoe UI", 8)
+        badge_font = QFont()
+        badge_font.setFamilies(["Inter", "Space Grotesk", "Segoe UI Variable Text", "Segoe UI"])
+        badge_font.setPointSize(8)
         badge_font.setBold(True)
         p.setFont(badge_font)
-        p.setPen(QColor("#94a3b8"))
+        p.setPen(QColor("#8da2c8"))
         p.drawText(rect.adjusted(8, 5, -8, -5), Qt.AlignTop | Qt.AlignLeft, "N ↑")
         zoom_txt = "Full Route" if self._zoom <= 1.01 else f"{self._zoom:g}× Corner Zoom"
         p.drawText(rect.adjusted(8, 5, -8, -5), Qt.AlignTop | Qt.AlignRight, zoom_txt)

@@ -105,11 +105,11 @@ class TimelineTrackCanvas(QWidget):
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
-        p.fillRect(self.rect(), QColor("#12151d"))
+        p.fillRect(self.rect(), QColor("#0b0e16"))
 
         # Ruler background
-        p.fillRect(0, 0, self.width(), RULER_H, QColor("#181c26"))
-        p.setPen(QPen(QColor("#262d3d"), 1.0))
+        p.fillRect(0, 0, self.width(), RULER_H, QColor("#101521"))
+        p.setPen(QPen(QColor("#1f283d"), 1.0))
         p.drawLine(0, RULER_H, self.width(), RULER_H)
 
         total = self._timeline.total_duration()
@@ -127,14 +127,16 @@ class TimelineTrackCanvas(QWidget):
 
         # Time ticks on ruler
         tick_count = max(4, min(14, self.width() // 90))
-        tick_font = QFont("Segoe UI", 8)
+        tick_font = QFont()
+        tick_font.setFamilies(["JetBrains Mono", "Cascadia Mono", "Consolas", "Inter", "Segoe UI"])
+        tick_font.setPointSize(8)
         p.setFont(tick_font)
         for i in range(tick_count + 1):
             t = (total * i) / float(tick_count)
             tx = self._time_to_x(t)
-            p.setPen(QColor("#475569"))
+            p.setPen(QColor("#384769"))
             p.drawLine(int(tx), RULER_H - 6, int(tx), RULER_H)
-            p.setPen(QColor("#94a3b8"))
+            p.setPen(QColor("#8da2c8"))
             p.drawText(QRectF(tx - 24, 2, 52, RULER_H - 8), Qt.AlignCenter, _fmt_tc(t))
 
         # Draw highlight markers on ruler
@@ -143,7 +145,7 @@ class TimelineTrackCanvas(QWidget):
             color = (
                 QColor("#facc15")
                 if hl.marker.kind == "peak_power"
-                else (QColor("#00d4ff") if hl.marker.kind == "top_speed" else QColor("#fb7185"))
+                else (QColor("#22d3ee") if hl.marker.kind == "top_speed" else QColor("#fb7185"))
             )
             p.setBrush(color)
             p.setPen(Qt.NoPen)
@@ -156,7 +158,9 @@ class TimelineTrackCanvas(QWidget):
             p.drawPolygon(diamond)
 
         # Draw clips
-        clip_font = QFont("Segoe UI", 8)
+        clip_font = QFont()
+        clip_font.setFamilies(["Inter", "Space Grotesk", "Segoe UI Variable Text", "Segoe UI"])
+        clip_font.setPointSize(8)
         clip_font.setBold(True)
         for seg in segs:
             x1 = self._time_to_x(seg.timeline_start)
@@ -168,14 +172,14 @@ class TimelineTrackCanvas(QWidget):
             p.setClipRect(rect)
 
             # Filmstrip thumbnails background
-            p.fillRect(rect, QColor("#1f2636"))
+            p.fillRect(rect, QColor("#151c2e"))
             thumbs = self._thumbnails.get(seg.clip.id)
             if thumbs:
                 tile_w = rect.width() / float(len(thumbs))
                 for idx, pm in enumerate(thumbs):
                     tr = QRectF(rect.left() + idx * tile_w, rect.top(), tile_w + 1, rect.height())
                     p.drawPixmap(tr.toRect(), pm)
-                p.fillRect(rect, QColor(12, 16, 24, 115))
+                p.fillRect(rect, QColor(9, 12, 22, 125))
 
             # Label + speed badge
             p.setFont(clip_font)
@@ -196,22 +200,22 @@ class TimelineTrackCanvas(QWidget):
             p.restore()
 
             # Border & trim edge handles
-            border_color = QColor("#00d4ff") if is_sel else QColor("#3b465e")
+            border_color = QColor("#818cf8") if is_sel else QColor("#2a3552")
             p.setPen(QPen(border_color, 2.0 if is_sel else 1.2))
             p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(rect, 4.0, 4.0)
+            p.drawRoundedRect(rect, 6.0, 6.0)
 
             if is_sel:
-                p.setBrush(QColor("#00d4ff"))
+                p.setBrush(QColor("#22d3ee"))
                 p.setPen(Qt.NoPen)
-                p.drawRect(QRectF(rect.left(), rect.top() + 8, 4.0, rect.height() - 16))
-                p.drawRect(QRectF(rect.right() - 4.0, rect.top() + 8, 4.0, rect.height() - 16))
+                p.drawRoundedRect(QRectF(rect.left(), rect.top() + 8, 4.0, rect.height() - 16), 2.0, 2.0)
+                p.drawRoundedRect(QRectF(rect.right() - 4.0, rect.top() + 8, 4.0, rect.height() - 16), 2.0, 2.0)
 
         # Draw playhead needle
         px = self._time_to_x(self._playhead)
-        p.setPen(QPen(QColor("#ef4444"), 2.0))
+        p.setPen(QPen(QColor("#f43f5e"), 2.0))
         p.drawLine(QPointF(px, 0), QPointF(px, self.height()))
-        p.setBrush(QColor("#ef4444"))
+        p.setBrush(QColor("#f43f5e"))
         p.setPen(Qt.NoPen)
         p.drawPolygon([QPointF(px - 6, 0), QPointF(px + 6, 0), QPointF(px, 9)])
 

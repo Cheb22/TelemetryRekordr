@@ -99,16 +99,16 @@ class GaugeGraphicsItem(QGraphicsObject):
             painter.drawPixmap(self.boundingRect().toRect(), self._pixmap)
 
         if self.isSelected():
-            pen = QPen(QColor("#00d4ff"), 1.6, Qt.DashLine)
+            pen = QPen(QColor("#818cf8"), 1.6, Qt.DashLine)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(self.boundingRect().adjusted(1, 1, -1, -1))
 
             # Bottom-right resize handle
             hr = self._handle_rect()
-            painter.setPen(QPen(QColor("#0f172a"), 1.2))
-            painter.setBrush(QBrush(QColor("#00d4ff")))
-            painter.drawRoundedRect(hr, 3.0, 3.0)
+            painter.setPen(QPen(QColor("#090b10"), 1.2))
+            painter.setBrush(QBrush(QColor("#22d3ee")))
+            painter.drawRoundedRect(hr, 4.0, 4.0)
 
     def hoverMoveEvent(self, event) -> None:
         if self.isSelected() and self._handle_rect().contains(event.pos()):
@@ -198,7 +198,7 @@ class _FitGraphicsView(QGraphicsView):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setFrameShape(QFrame.NoFrame)
-        self.setBackgroundBrush(QBrush(QColor("#0b0d12")))
+        self.setBackgroundBrush(QBrush(QColor("#07090f")))
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -232,8 +232,8 @@ class PreviewCanvas(QWidget):
 
         self._scene = QGraphicsScene(0, 0, self._canvas_w, self._canvas_h, self)
         self._bg_rect = QGraphicsRectItem(0, 0, self._canvas_w, self._canvas_h)
-        self._bg_rect.setBrush(QBrush(QColor("#141821")))
-        self._bg_rect.setPen(QPen(QColor("#2c3446"), 1.5))
+        self._bg_rect.setBrush(QBrush(QColor("#0d111a")))
+        self._bg_rect.setPen(QPen(QColor("#242e45"), 1.5))
         self._bg_rect.setZValue(0.0)
         self._scene.addItem(self._bg_rect)
 
