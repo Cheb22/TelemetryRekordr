@@ -18,6 +18,7 @@ from app.color_grader import ColorGradeSettings, apply_preview_grade_qimage
 from app.exporter import ExportProgress, ExportResult, ExportSettings, VideoExporter
 from app.fit_parser import TelemetrySeries
 from app.gauge_layout import GaugeLayout
+from app.highlights import HighlightReelConfig, HighlightReelResult, generate_highlights_reel
 from app.paths import get_ffmpeg_path, get_thumbnail_cache_dir, has_gyroflow
 from app.stabilizer import (
     ShakeReport,
@@ -868,6 +869,45 @@ class ShakeDetectThread(QThread):
             self.detection_finished.emit(True, report, report.summary)
         except Exception as exc:
             self.detection_finished.emit(False, None, f"Shake detection failed: {exc}")
+
+
+class HighlightsBuilderThread(QThread):
+    """Runs action highlights analysis and quick-cut timeline assembly off the UI thread."""
+
+    progress_changed = Signal(float, str)  # (fraction 0..1, status_text)
+    highlights_finished = Signal(bool, object, str)  # (success, Optional[HighlightReelResult], message)
+
+    def __init__(
+        self,
+        timeline: Timeline,
+        config: HighlightReelConfig,
+        series: Optional[TelemetrySeries] = None,
+        ffmpeg_bin: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._timeline = Timeline.from_dict(timeline.to_dict())
+        self._config = HighlightReelConfig(**vars(config))
+        self._series = series
+        self._ffmpeg_bin = ffmpeg_bin or get_ffmpeg_path()
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            result: HighlightReelResult = generate_highlights_reel(
+                timeline=self._timeline,
+                series=self._series,
+                config=self._config,
+                ffmpeg_bin=self._ffmpeg_bin,
+                progress_cb=lambda frac, txt: self.progress_changed.emit(float(frac), str(txt)),
+                cancel_check=self._cancel.is_set,
+            )
+            self.highlights_finished.emit(True, result, result.summary)
+        except Exception as exc:
+            self.highlights_finished.emit(False, None, f"Highlights build failed: {exc}")
 
 
 class ExportThread(QThread):

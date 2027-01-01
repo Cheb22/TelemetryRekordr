@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
 import os
 import re
+import shutil
 import struct
 import subprocess
 import time
@@ -326,7 +328,13 @@ class StabilizationSettings:
 
 def _no_window_kwargs() -> dict:
     if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= getattr(subprocess, "STARTF_USESHOWWINDOW", 0x00000001)
+        si.wShowWindow = getattr(subprocess, "SW_HIDE", 0)
+        return {
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            "startupinfo": si,
+        }
     return {}
 
 
@@ -1029,15 +1037,99 @@ def parse_gyroflow_progress_line(line: str) -> Optional[Tuple[float, str]]:
     return None
 
 
+_HIDDEN_GF_PS_SCRIPT = (
+    "$cfg = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($env:CC_GF_PAYLOAD)) | ConvertFrom-Json;"
+    "$si = New-Object System.Diagnostics.ProcessStartInfo;"
+    "$si.FileName = $cfg.exe;"
+    "$si.Arguments = $cfg.args;"
+    "if ($cfg.cwd) { $si.WorkingDirectory = $cfg.cwd };"
+    "$si.UseShellExecute = $false;"
+    "$si.CreateNoWindow = $false;"
+    "$si.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden;"
+    "$p = [System.Diagnostics.Process]::Start($si);"
+    "$p.WaitForExit();"
+    "exit $p.ExitCode"
+)
+
+
+def _build_hidden_windows_gyroflow_launch(
+    cmd: List[str],
+    cwd: Optional[str],
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[List[str], Dict[str, str]]:
+    """Wrap Gyroflow.exe inside a windowless console host on Windows.
+
+    Gyroflow.exe is compiled with `#![windows_subsystem = "windows"]` and calls
+    `if AttachConsole(ATTACH_PARENT_PROCESS).is_err() { AllocConsole(); }` in CLI mode.
+    Spawning it directly from a GUI app (CadenceCut.exe) therefore pops up a visible
+    black console window even with `CREATE_NO_WINDOW`. Hosting it under `powershell.exe`
+    launched with `CREATE_NO_WINDOW` gives Gyroflow a 100% windowless parent console so
+    `AttachConsole` succeeds silently and `AllocConsole()` is never called, while stdout
+    streams directly to our pipe with zero quoting issues.
+    """
+    base_env = dict(os.environ if env is None else env)
+    ps_exe = shutil.which("powershell.exe") or shutil.which("powershell")
+    if not ps_exe:
+        return cmd, base_env
+
+    payload = json.dumps(
+        {
+            "exe": cmd[0],
+            "args": subprocess.list2cmdline(cmd[1:]),
+            "cwd": cwd or "",
+        },
+        ensure_ascii=False,
+    )
+    base_env["CC_GF_PAYLOAD"] = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    encoded_script = base64.b64encode(_HIDDEN_GF_PS_SCRIPT.encode("utf-16-le")).decode("ascii")
+    wrapped_cmd = [
+        ps_exe,
+        "-NoProfile",
+        "-NonInteractive",
+        "-WindowStyle",
+        "Hidden",
+        "-EncodedCommand",
+        encoded_script,
+    ]
+    return wrapped_cmd, base_env
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate a child process (and its Windows descendant tree if wrapped)."""
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=5,
+                **_no_window_kwargs(),
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+
+
 def _run_gyroflow_once(
     cmd: List[str],
     cwd: Optional[str],
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Tuple[int, str]:
+    launch_cmd = cmd
+    launch_env: Optional[Dict[str, str]] = None
+    if os.name == "nt":
+        launch_cmd, launch_env = _build_hidden_windows_gyroflow_launch(cmd, cwd)
+
     proc = subprocess.Popen(
-        cmd,
+        launch_cmd,
         cwd=cwd,
+        env=launch_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -1053,7 +1145,7 @@ def _run_gyroflow_once(
         assert proc.stdout is not None
         while True:
             if cancel_check is not None and cancel_check():
-                proc.terminate()
+                _terminate_process_tree(proc)
                 break
             chunk = proc.stdout.read(2048)
             if not chunk:
@@ -1080,6 +1172,13 @@ def _run_gyroflow_once(
                     log_lines.append(line)
                     if len(log_lines) > 140:
                         del log_lines[:40]
+        tail = buf.decode("utf-8", errors="replace").strip()
+        if tail:
+            parsed = parse_gyroflow_progress_line(tail)
+            if parsed is not None and progress_cb is not None:
+                progress_cb(parsed[0], parsed[1])
+            else:
+                log_lines.append(tail)
     finally:
         rc = proc.wait()
 

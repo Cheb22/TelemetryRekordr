@@ -21,6 +21,7 @@ from app import APP_NAME, APP_VERSION, PROJECT_EXT
 from app.exporter import ExportProgress, ExportResult, ExportSettings, estimate_export_size_mb
 from app.fit_parser import TelemetrySample, TelemetrySeries, parse_fit_file
 from app.gauge_layout import OVERLAY_THEMES, GaugeLayout
+from app.highlights import HighlightReelConfig, HighlightReelResult
 from app.paths import (
     get_ffmpeg_path,
     get_ffprobe_path,
@@ -33,7 +34,7 @@ from app.paths import (
 )
 from app.project import StudioProject
 from app.stabilizer import STABILIZATION_PRESETS, ShakeReport, get_gyroflow_cache_path
-from app.timeline import AudioTrack
+from app.timeline import AudioTrack, Timeline
 from app.ui.inspector_panel import InspectorPanel
 from app.ui.preview_canvas import PreviewCanvas
 from app.ui.timeline_widget import TimelineWidget
@@ -41,6 +42,7 @@ from app.ui.workers import (
     EncoderProbeThread,
     ExportThread,
     FrameDecodeWorker,
+    HighlightsBuilderThread,
     PreviewStreamThread,
     ShakeDetectThread,
     StabilizeAnalyzeThread,
@@ -84,6 +86,9 @@ class MainWindow(QMainWindow):
         self._preview_stream: Optional[PreviewStreamThread] = None
         self._stabilize_thread: Optional[StabilizeAnalyzeThread] = None
         self._shake_detect_thread: Optional[ShakeDetectThread] = None
+        self._highlights_thread: Optional[HighlightsBuilderThread] = None
+        self._highlights_pending_cfg: Optional[HighlightReelConfig] = None
+        self._full_timeline_backup: Optional[dict] = None
         self._export_thread: Optional[ExportThread] = None
         self._encoder_probe_thread: Optional[EncoderProbeThread] = None
 
@@ -154,6 +159,8 @@ class MainWindow(QMainWindow):
         self.inspector.stabilize_detect_shake_requested.connect(self._on_stabilize_detect_shake)
         self.inspector.stabilize_analyze_requested.connect(self._on_stabilize_analyze)
         self.inspector.stabilize_cancel_requested.connect(self._on_stabilize_cancel)
+        self.inspector.highlights_requested.connect(self._on_highlights_requested)
+        self.inspector.restore_full_timeline_requested.connect(self._on_restore_full_timeline)
 
         self.inspector.fit_import_requested.connect(self._on_import_fit)
         self.inspector.auto_sync_requested.connect(self._on_auto_sync)
@@ -830,6 +837,119 @@ class MainWindow(QMainWindow):
             else:
                 self._request_preview_refresh()
 
+    def _on_highlights_requested(self, cfg: HighlightReelConfig) -> None:
+        if self._highlights_thread is not None and self._highlights_thread.isRunning():
+            return
+
+        # Always analyze the original full ride if user re-rolls highlights settings
+        source_timeline = (
+            Timeline.from_dict(self._full_timeline_backup)
+            if self._full_timeline_backup is not None
+            else self.project.timeline
+        )
+        if not source_timeline.clips:
+            QMessageBox.information(
+                self,
+                "Auto 30s Highlights",
+                "Import at least one video clip before creating a Highlights Reel.",
+            )
+            return
+
+        cfg.ftp_watts = self.project.active_layout.ftp_watts
+        cfg.max_hr = self.project.active_layout.max_hr
+        cfg.units = self.project.active_layout.units
+        self._highlights_pending_cfg = cfg
+
+        if self._preview_stream is not None:
+            self._stop_preview_stream()
+            self.timeline_widget.set_playing(False)
+            self.preview_canvas.set_playing_state(False)
+
+        self.inspector.set_highlights_state(
+            f"Scanning ride for top {int(round(cfg.target_duration_s))}s action moments…",
+            progress=0.05,
+            running=True,
+        )
+        self._highlights_thread = HighlightsBuilderThread(
+            timeline=source_timeline,
+            config=cfg,
+            series=self.series,
+            parent=self,
+        )
+        self._highlights_thread.progress_changed.connect(
+            lambda f, txt: self.inspector.set_highlights_state(txt, progress=f, running=True)
+        )
+        self._highlights_thread.highlights_finished.connect(self._on_highlights_finished)
+        self._highlights_thread.start()
+
+    def _on_highlights_finished(
+        self,
+        success: bool,
+        result: Optional[HighlightReelResult],
+        message: str,
+    ) -> None:
+        if success and result is not None:
+            if self._full_timeline_backup is None:
+                self._full_timeline_backup = self.project.timeline.to_dict()
+
+            self.project.timeline = result.timeline
+            self._playhead = 0.0
+            self.timeline_widget.set_timeline(self.project.timeline)
+            for clip in self.project.timeline.clips:
+                if Path(clip.source_path).is_file():
+                    self._schedule_thumbnails(clip.id, clip.source_path, clip.media_info.duration)
+
+            target_aspect = (
+                self._highlights_pending_cfg.aspect_ratio
+                if self._highlights_pending_cfg is not None
+                else "16:9"
+            )
+            if target_aspect in ("16:9", "9:16") and (
+                self.project.active_aspect != target_aspect or self._transparent_preview
+            ):
+                self.inspector.set_export_mode(target_aspect)
+
+            self._on_timeline_modified()
+            self.inspector.set_highlights_state(
+                result.summary,
+                progress=1.0,
+                running=False,
+                can_restore=True,
+            )
+            self.statusBar().showMessage(result.summary, 7000)
+        else:
+            self.inspector.set_highlights_state(
+                message,
+                progress=None,
+                running=False,
+                can_restore=self._full_timeline_backup is not None,
+            )
+            self.statusBar().showMessage(message, 6000)
+
+    def _on_restore_full_timeline(self) -> None:
+        if self._full_timeline_backup is None:
+            return
+        if self._preview_stream is not None:
+            self._stop_preview_stream()
+            self.timeline_widget.set_playing(False)
+            self.preview_canvas.set_playing_state(False)
+
+        self.project.timeline = Timeline.from_dict(self._full_timeline_backup)
+        self._full_timeline_backup = None
+        self._playhead = 0.0
+        self.timeline_widget.set_timeline(self.project.timeline)
+        for clip in self.project.timeline.clips:
+            if Path(clip.source_path).is_file():
+                self._schedule_thumbnails(clip.id, clip.source_path, clip.media_info.duration)
+        self._on_timeline_modified()
+        self.inspector.set_highlights_state(
+            "Restored original full-ride timeline",
+            progress=None,
+            running=False,
+            can_restore=False,
+        )
+        self.statusBar().showMessage("Restored full ride timeline", 4000)
+
     def _on_style_preset_applied(self, theme_id: str) -> None:
         self.project.sync_shared_layout_settings()
         self.preview_canvas.rebuild_gauges()
@@ -1125,6 +1245,7 @@ class MainWindow(QMainWindow):
         self.project = StudioProject()
         self.project_path = None
         self.series = None
+        self._full_timeline_backup = None
         self._playhead = 0.0
         self.timeline_widget.set_timeline(self.project.timeline)
         self.preview_canvas.set_telemetry_series(None)
@@ -1132,6 +1253,12 @@ class MainWindow(QMainWindow):
         self.preview_canvas.set_layout(self.project.active_layout, transparent_mode=False)
         self.preview_canvas.set_video_frames(None, None)
         self.inspector.set_fit_status("No .fit telemetry loaded")
+        self.inspector.set_highlights_state(
+            "Import clips (and optional .fit) to auto-cut a 30s action reel",
+            progress=None,
+            running=False,
+            can_restore=False,
+        )
         self._sync_inspector_all()
         self._update_status_bar()
         self._refresh_size_estimate()
@@ -1155,7 +1282,14 @@ class MainWindow(QMainWindow):
         self._stop_preview_stream()
         self.project = loaded
         self.project_path = Path(path)
+        self._full_timeline_backup = None
         self._playhead = 0.0
+        self.inspector.set_highlights_state(
+            "Import clips (and optional .fit) to auto-cut a 30s action reel",
+            progress=None,
+            running=False,
+            can_restore=False,
+        )
         self.timeline_widget.set_timeline(self.project.timeline)
         for clip in self.project.timeline.clips:
             if Path(clip.source_path).is_file():
@@ -1226,6 +1360,9 @@ class MainWindow(QMainWindow):
             self._stabilize_thread.wait(2000)
         if self._shake_detect_thread is not None and self._shake_detect_thread.isRunning():
             self._shake_detect_thread.wait(2000)
+        if self._highlights_thread is not None and self._highlights_thread.isRunning():
+            self._highlights_thread.cancel()
+            self._highlights_thread.wait(2000)
         if self._export_thread is not None and self._export_thread.isRunning():
             self._export_thread.cancel()
             self._export_thread.wait(3000)

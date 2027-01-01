@@ -31,6 +31,7 @@ from app.color_grader import COLOR_PRESETS, ColorGradeSettings
 from app.exporter import EXPORT_PRESETS, QUALITY_MODES, ExportProgress, ExportSettings
 from app.fit_parser import TelemetrySample, TelemetrySeries
 from app.gauge_layout import GAUGE_DISPLAY_NAMES, GAUGE_KINDS, OVERLAY_THEMES, GaugeLayout
+from app.highlights import HighlightReelConfig
 from app.paths import get_gyroflow_path, get_luts_dir, get_user_presets_dir, has_gyroflow
 from app.stabilizer import STABILIZATION_PRESETS, StabilizationSettings
 from app.timeline import AudioTrack
@@ -48,6 +49,8 @@ class InspectorPanel(QTabWidget):
     stabilize_detect_shake_requested = Signal()
     stabilize_analyze_requested = Signal()
     stabilize_cancel_requested = Signal()
+    highlights_requested = Signal(object)  # HighlightReelConfig
+    restore_full_timeline_requested = Signal()
 
     # Telemetry & Sync signals
     fit_import_requested = Signal()
@@ -166,6 +169,81 @@ class InspectorPanel(QTabWidget):
             self._wf_labels[key] = lbl
 
         vbox.addWidget(grp_steps)
+
+        # Auto 30s Action Highlights Reel (Quick Cuts)
+        grp_hl = QGroupBox("Auto 30s Highlights Reel (Quick Cuts)")
+        hl_v = QVBoxLayout(grp_hl)
+        hl_v.setSpacing(8)
+
+        hl_hint = QLabel(
+            "Automatically finds peak cycling action (sprints, descents, steep climbs, fast corners — "
+            "or high visual motion if no .fit is loaded) and cuts a punchy 16:9 highlight reel."
+        )
+        hl_hint.setWordWrap(True)
+        hl_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        hl_v.addWidget(hl_hint)
+
+        hl_form = QFormLayout()
+        hl_form.setSpacing(6)
+
+        self._combo_hl_dur = QComboBox()
+        self._combo_hl_dur.addItem("30s (Shorts / Highlight)", 30.0)
+        self._combo_hl_dur.addItem("15s (Teaser)", 15.0)
+        self._combo_hl_dur.addItem("45s (Extended)", 45.0)
+        self._combo_hl_dur.addItem("60s (Full Reel)", 60.0)
+        hl_form.addRow("Target Length:", self._combo_hl_dur)
+
+        self._combo_hl_cut = QComboBox()
+        self._combo_hl_cut.addItem("3.0s — Dynamic Quick Cuts", 3.0)
+        self._combo_hl_cut.addItem("2.0s — Rapid Fire", 2.0)
+        self._combo_hl_cut.addItem("2.5s — Fast Action", 2.5)
+        self._combo_hl_cut.addItem("4.0s — Smooth Cuts", 4.0)
+        hl_form.addRow("Cut Pace:", self._combo_hl_cut)
+
+        self._combo_hl_aspect = QComboBox()
+        self._combo_hl_aspect.addItem("16:9 Widescreen Shorts (Default)", "16:9")
+        self._combo_hl_aspect.addItem("9:16 Vertical Shorts / Reels", "9:16")
+        hl_form.addRow("Aspect Format:", self._combo_hl_aspect)
+
+        self._combo_hl_trans = QComboBox()
+        self._combo_hl_trans.addItem("Hard Cuts (Snappy)", "none")
+        self._combo_hl_trans.addItem("Quick Dissolve (0.25s)", "dissolve")
+        self._combo_hl_trans.addItem("Quick Fade (0.25s)", "fade")
+        hl_form.addRow("Transitions:", self._combo_hl_trans)
+
+        self._chk_hl_chrono = QCheckBox("Keep ride order (uncheck for peak-action-first)")
+        self._chk_hl_chrono.setChecked(True)
+        hl_form.addRow("", self._chk_hl_chrono)
+        hl_v.addLayout(hl_form)
+
+        self._hl_progress = QProgressBar()
+        self._hl_progress.setRange(0, 1000)
+        self._hl_progress.setValue(0)
+        self._hl_progress.setVisible(False)
+        hl_v.addWidget(self._hl_progress)
+
+        self._lbl_hl_status = QLabel("Import clips (and optional .fit) to auto-cut a 30s action reel")
+        self._lbl_hl_status.setWordWrap(True)
+        self._lbl_hl_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        hl_v.addWidget(self._lbl_hl_status)
+
+        hl_btn_row = QHBoxLayout()
+        self._btn_hl_build = QPushButton("⚡ Auto-Create 30s Highlights")
+        self._btn_hl_build.setProperty("accent", "true")
+        self._btn_hl_build.setToolTip(
+            "Non-destructively builds a quick-cut action timeline; click 'Restore Full Ride' anytime to revert"
+        )
+        self._btn_hl_build.clicked.connect(self._on_build_highlights_clicked)
+        hl_btn_row.addWidget(self._btn_hl_build, 2)
+
+        self._btn_hl_restore = QPushButton("↩ Restore Full Ride")
+        self._btn_hl_restore.setEnabled(False)
+        self._btn_hl_restore.setToolTip("Restore your original full-length timeline before highlights were generated")
+        self._btn_hl_restore.clicked.connect(self.restore_full_timeline_requested.emit)
+        hl_btn_row.addWidget(self._btn_hl_restore, 1)
+        hl_v.addLayout(hl_btn_row)
+
+        vbox.addWidget(grp_hl)
 
         # Cycling Stabilization Studio (Gyroflow CLI + FFmpeg vidstab)
         grp_stab = QGroupBox("Cycling Video Stabilization (Gyroflow / vidstab)")
@@ -1069,6 +1147,47 @@ class InspectorPanel(QTabWidget):
             self._stab_progress.setValue(int(round(max(0.0, min(1.0, progress)) * 1000)))
         elif not running:
             self._stab_progress.setVisible(False)
+
+    def current_highlights_config(self) -> HighlightReelConfig:
+        tr = str(self._combo_hl_trans.currentData() or "none")
+        return HighlightReelConfig(
+            target_duration_s=float(self._combo_hl_dur.currentData() or 30.0),
+            cut_duration_s=float(self._combo_hl_cut.currentData() or 3.0),
+            aspect_ratio=str(self._combo_hl_aspect.currentData() or "16:9"),
+            transition=tr,
+            transition_duration=0.25 if tr != "none" else 0.0,
+            chronological=self._chk_hl_chrono.isChecked(),
+            ftp_watts=self._layout.ftp_watts,
+            max_hr=self._layout.max_hr,
+            units=self._layout.units,
+        )
+
+    def set_highlights_state(
+        self,
+        text: str,
+        progress: Optional[float] = None,
+        running: bool = False,
+        can_restore: Optional[bool] = None,
+    ) -> None:
+        self._lbl_hl_status.setText(text)
+        self._btn_hl_build.setEnabled(not running)
+        if can_restore is not None:
+            self._btn_hl_restore.setEnabled(bool(can_restore) and not running)
+        elif running:
+            self._btn_hl_restore.setEnabled(False)
+        if progress is not None:
+            self._hl_progress.setVisible(True)
+            self._hl_progress.setValue(int(round(max(0.0, min(1.0, progress)) * 1000)))
+        elif not running:
+            self._hl_progress.setVisible(False)
+
+    def _on_build_highlights_clicked(self) -> None:
+        self.highlights_requested.emit(self.current_highlights_config())
+
+    def set_export_mode(self, mode: str) -> None:
+        """Programmatically switch export/preview aspect mode ('16:9', '9:16', or 'overlay_only')."""
+        if mode in ("16:9", "9:16", "overlay_only"):
+            self._set_export_mode(mode)
 
     def set_fit_status(self, text: str) -> None:
         self._lbl_fit_status.setText(text)
