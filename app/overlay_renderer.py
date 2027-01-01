@@ -422,9 +422,6 @@ class OverlayRenderer:
             return
 
         painter.save()
-        if intro_outro.logo_dim_bg > 0.01:
-            scrim_a = int(round(255 * intro_outro.logo_dim_bg * alpha))
-            painter.fillRect(0, 0, full_width, full_height, QColor(8, 12, 20, scrim_a))
         painter.setOpacity(alpha)
         dx = (full_width - logo.width()) * 0.5
         dy = (full_height - logo.height()) * 0.5

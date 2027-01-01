@@ -293,70 +293,104 @@ class IntroOutroSettings:
     def is_active(self) -> bool:
         return self.has_fades() or self.has_logos()
 
-    def intro_window_s(self, total_dur: float) -> float:
-        base = self.fade_in_s if self.fade_in_s >= 1.0 else self.logo_duration_s
-        return min(base, max(0.2, total_dur * 0.45))
-
-    def outro_window_s(self, total_dur: float) -> float:
-        base = self.fade_out_s if self.fade_out_s >= 1.0 else self.logo_duration_s
-        return min(base, max(0.2, total_dur * 0.45))
-
-    def intro_logo_alpha_at(self, t: float, total_dur: float) -> float:
-        if not self.intro_logo_path or total_dur <= 0.2:
+    def intro_slate_s(self) -> float:
+        """Duration of the dedicated black Start Logo slate played BEFORE video begins."""
+        if not self.intro_logo_path:
             return 0.0
-        win = self.intro_window_s(total_dur)
-        if t < 0.0 or t >= win:
+        return self.fade_in_s if self.fade_in_s >= 1.0 else self.logo_duration_s
+
+    def outro_slate_s(self) -> float:
+        """Duration of the dedicated black End Logo slate played AFTER video finishes fading out."""
+        if not self.outro_logo_path:
+            return 0.0
+        return self.fade_out_s if self.fade_out_s >= 1.0 else self.logo_duration_s
+
+    def video_fade_in_s(self, video_dur: float) -> float:
+        """Fade-in duration applied to the ride video itself (right after any Start Logo slate)."""
+        if video_dur <= 0.2:
+            return 0.0
+        if self.fade_in_s >= 0.05:
+            return min(self.fade_in_s, video_dur * 0.40)
+        if self.intro_logo_path:
+            # Smooth short reveal from black after the Start Logo slate even when fade slider is 0
+            return min(0.75, video_dur * 0.30)
+        return 0.0
+
+    def video_fade_out_s(self, video_dur: float) -> float:
+        """Fade-out duration applied to the ride video itself (right before any End Logo slate)."""
+        if video_dur <= 0.2:
+            return 0.0
+        if self.fade_out_s >= 0.05:
+            return min(self.fade_out_s, video_dur * 0.40)
+        if self.outro_logo_path:
+            return min(0.75, video_dur * 0.30)
+        return 0.0
+
+    def intro_logo_alpha_at(self, output_t: float, video_dur: float) -> float:
+        """Alpha [0..1] of the Start Logo on its dedicated pre-video black slate [0 .. intro_slate_s]."""
+        win = self.intro_slate_s()
+        if win <= 0.0 or output_t < 0.0 or output_t >= win:
             return 0.0
         ramp_in = min(0.45, win * 0.25)
         ramp_out = min(0.55, win * 0.30)
-        if t < ramp_in and ramp_in > 1e-4:
-            return _smoothstep(t / ramp_in)
-        if t > win - ramp_out and ramp_out > 1e-4:
-            return _smoothstep((win - t) / ramp_out)
+        if output_t < ramp_in and ramp_in > 1e-4:
+            return _smoothstep(output_t / ramp_in)
+        if output_t > win - ramp_out and ramp_out > 1e-4:
+            return _smoothstep((win - output_t) / ramp_out)
         return 1.0
 
-    def outro_logo_alpha_at(self, t: float, total_dur: float) -> float:
-        if not self.outro_logo_path or total_dur <= 0.2:
+    def outro_logo_alpha_at(self, output_t: float, video_dur: float) -> float:
+        """Alpha [0..1] of the End Logo on its dedicated post-video black slate [intro+video .. total]."""
+        win = self.outro_slate_s()
+        if win <= 0.0:
             return 0.0
-        win = self.outro_window_s(total_dur)
-        start = total_dur - win
-        if t <= start or t > total_dur:
+        start = self.intro_slate_s() + max(0.0, video_dur)
+        end = start + win
+        if output_t <= start or output_t > end:
             return 0.0
-        local_t = t - start
+        local_t = output_t - start
         ramp_in = min(0.50, win * 0.28)
-        ramp_out = min(0.40, win * 0.22)
+        ramp_out = min(0.45, win * 0.25)
         if local_t < ramp_in and ramp_in > 1e-4:
             return _smoothstep(local_t / ramp_in)
         if local_t > win - ramp_out and ramp_out > 1e-4:
             return _smoothstep((win - local_t) / ramp_out)
         return 1.0
 
-    def hud_alpha_at(self, t: float, total_dur: float) -> float:
-        """Opacity multiplier for telemetry HUD gauges during intro/outro fades."""
+    def hud_alpha_at(self, output_t: float, video_dur: float) -> float:
+        """Telemetry HUD opacity: hidden (0.0) on logo slates, fading in/out smoothly with the ride video."""
+        if video_dur <= 0.2:
+            return 0.0
+        in_slate = self.intro_slate_s()
+        vid_t = output_t - in_slate
+        if vid_t < 0.0 or vid_t > video_dur:
+            return 0.0
         alpha = 1.0
-        if self.fade_in_s >= 0.05 and total_dur > 0.2:
-            eff_in = min(self.fade_in_s, total_dur * 0.45)
-            if t < eff_in:
-                alpha = min(alpha, _smoothstep(t / max(0.05, eff_in)))
-        if self.fade_out_s >= 0.05 and total_dur > 0.2:
-            eff_out = min(self.fade_out_s, total_dur * 0.45)
-            rem = total_dur - t
-            if rem < eff_out:
-                alpha = min(alpha, _smoothstep(rem / max(0.05, eff_out)))
+        eff_in = self.video_fade_in_s(video_dur)
+        if eff_in >= 0.05 and vid_t < eff_in:
+            alpha = min(alpha, _smoothstep(vid_t / eff_in))
+        eff_out = self.video_fade_out_s(video_dur)
+        rem = video_dur - vid_t
+        if eff_out >= 0.05 and rem < eff_out:
+            alpha = min(alpha, _smoothstep(rem / eff_out))
         return max(0.0, min(1.0, alpha))
 
-    def video_black_opacity_at(self, t: float, total_dur: float) -> float:
-        """Black fade opacity for live preview matching FFmpeg fade=t=in / fade=t=out."""
+    def video_black_opacity_at(self, output_t: float, video_dur: float) -> float:
+        """Black opacity for live preview: 1.0 on logo slates, fading cleanly in/out on ride video."""
+        if video_dur <= 0.2:
+            return 0.0
+        in_slate = self.intro_slate_s()
+        vid_t = output_t - in_slate
+        if vid_t < 0.0 or vid_t > video_dur:
+            return 1.0
         dark = 0.0
-        if self.fade_in_s >= 0.05 and total_dur > 0.2:
-            eff_in = min(self.fade_in_s, total_dur * 0.45)
-            if t < eff_in:
-                dark = max(dark, 1.0 - max(0.0, t / max(0.05, eff_in)))
-        if self.fade_out_s >= 0.05 and total_dur > 0.2:
-            eff_out = min(self.fade_out_s, total_dur * 0.45)
-            rem = total_dur - t
-            if rem < eff_out:
-                dark = max(dark, 1.0 - max(0.0, rem / max(0.05, eff_out)))
+        eff_in = self.video_fade_in_s(video_dur)
+        if eff_in >= 0.05 and vid_t < eff_in:
+            dark = max(dark, 1.0 - max(0.0, vid_t / eff_in))
+        eff_out = self.video_fade_out_s(video_dur)
+        rem = video_dur - vid_t
+        if eff_out >= 0.05 and rem < eff_out:
+            dark = max(dark, 1.0 - max(0.0, rem / eff_out))
         return max(0.0, min(1.0, dark))
 
     def to_dict(self) -> dict:
@@ -401,6 +435,19 @@ class Timeline:
         self.gopro_audio_volume: float = max(0.0, min(1.5, float(gopro_audio_volume)))
         self.telemetry_offset_s: float = float(telemetry_offset_s)
         self.intro_outro: IntroOutroSettings = intro_outro or IntroOutroSettings()
+
+    def intro_slate_duration(self) -> float:
+        return self.intro_outro.intro_slate_s() if (self.intro_outro and self.clips) else 0.0
+
+    def outro_slate_duration(self) -> float:
+        return self.intro_outro.outro_slate_s() if (self.intro_outro and self.clips) else 0.0
+
+    def output_duration(self) -> float:
+        """Total output duration including dedicated pre-video Start Logo and post-video End Logo slates."""
+        vid_dur = self.total_duration()
+        if vid_dur <= 0.0:
+            return 0.0
+        return vid_dur + self.intro_slate_duration() + self.outro_slate_duration()
 
     def add_clip(
         self,

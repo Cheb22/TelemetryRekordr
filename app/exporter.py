@@ -340,7 +340,7 @@ def estimate_export_size_mb(
     layout: Optional[GaugeLayout] = None,
 ) -> Tuple[float, float, int]:
     """Return (source_size_mb, estimated_export_mb, target_video_kbps)."""
-    total_dur = timeline.total_duration()
+    total_dur = timeline.output_duration()
     source_bytes = 0.0
     for clip in timeline.clips:
         if clip.media_info.file_size > 0 and clip.media_info.duration > 0.1:
@@ -482,7 +482,10 @@ def build_ffmpeg_command(
     if not segs:
         raise ValueError("Cannot export video: timeline has no clips.")
 
-    total_dur = timeline.total_duration()
+    video_dur = timeline.total_duration()
+    intro_slate_s = timeline.intro_slate_duration()
+    outro_slate_s = timeline.outro_slate_duration()
+    total_dur = timeline.output_duration()
     any_cam_audio = any(seg.clip.media_info.has_audio for seg in segs)
     music = timeline.audio_track
     has_music = bool(music is not None and music.enabled and music.source_path and music.volume > 0.001)
@@ -727,19 +730,43 @@ def build_ffmpeg_command(
         )
         curr_v = "v_with_pip"
 
-    # 8b. Optional Intro / Outro video fade-in & fade-out (applied before logo overlay so logos shine cleanly)
-    if intro_outro is not None and intro_outro.has_fades() and total_dur > 0.2:
+    # 8b. Optional Intro / Outro video fade-in & fade-out on the ride video itself,
+    #     followed by dedicated black slates BEFORE (Start Logo) and AFTER (End Logo):
+    #     Sequence: [Start Logo Slate] -> [Fade In -> Ride Video -> Fade Out] -> [End Logo Slate]
+    vid_fade_in = intro_outro.video_fade_in_s(video_dur) if intro_outro is not None else 0.0
+    vid_fade_out = intro_outro.video_fade_out_s(video_dur) if intro_outro is not None else 0.0
+    if (vid_fade_in >= 0.05 or vid_fade_out >= 0.05) and video_dur > 0.2:
         v_fades: List[str] = []
-        if intro_outro.fade_in_s >= 0.05:
-            eff_in = min(intro_outro.fade_in_s, total_dur * 0.45)
-            v_fades.append(f"fade=t=in:st=0:d={eff_in:.3f}")
-        if intro_outro.fade_out_s >= 0.05:
-            eff_out = min(intro_outro.fade_out_s, total_dur * 0.45)
-            st_out = max(0.0, total_dur - eff_out)
-            v_fades.append(f"fade=t=out:st={st_out:.3f}:d={eff_out:.3f}")
+        if vid_fade_in >= 0.05:
+            v_fades.append(f"fade=t=in:st=0:d={vid_fade_in:.3f}")
+        if vid_fade_out >= 0.05:
+            st_out = max(0.0, video_dur - vid_fade_out)
+            v_fades.append(f"fade=t=out:st={st_out:.3f}:d={vid_fade_out:.3f}")
         if v_fades:
             filter_parts.append(f"[{curr_v}]{','.join(v_fades)}[v_faded]")
             curr_v = "v_faded"
+
+    if intro_slate_s >= 0.05 or outro_slate_s >= 0.05:
+        slate_fmt = clip_pix_fmt
+        filter_parts.append(
+            f"[{curr_v}]fps={target_fps},setsar=1,settb=AVTB,setpts=PTS-STARTPTS,format={slate_fmt}[v_main_norm]"
+        )
+        slate_inputs: List[str] = []
+        if intro_slate_s >= 0.05:
+            filter_parts.append(
+                f"color=c=black:s={width}x{height}:r={target_fps}:d={intro_slate_s:.4f},"
+                f"setsar=1,settb=AVTB,format={slate_fmt}[v_intro_slate]"
+            )
+            slate_inputs.append("[v_intro_slate]")
+        slate_inputs.append("[v_main_norm]")
+        if outro_slate_s >= 0.05:
+            filter_parts.append(
+                f"color=c=black:s={width}x{height}:r={target_fps}:d={outro_slate_s:.4f},"
+                f"setsar=1,settb=AVTB,format={slate_fmt}[v_outro_slate]"
+            )
+            slate_inputs.append("[v_outro_slate]")
+        filter_parts.append(f"{''.join(slate_inputs)}concat=n={len(slate_inputs)}:v=1:a=0[v_slated]")
+        curr_v = "v_slated"
 
     # 9. Composite tight-bounded RGBA telemetry + intro/outro logo overlay piped from stdin
     if overlay_idx is not None:
@@ -748,7 +775,7 @@ def build_ffmpeg_command(
         )
         curr_v = "v_out"
 
-    # 10. GoPro audio cleanup/volume + optional MP3 music mixing
+    # 10. GoPro audio cleanup/volume + camera intro/outro fade & slate delay + optional MP3 music mixing
     if use_cam_audio and curr_a is not None:
         cam_filters: List[str] = []
         wind_flt = build_audio_filter(color_settings.wind_noise_reduction)
@@ -756,6 +783,16 @@ def build_ffmpeg_command(
             cam_filters.append(wind_flt)
         if abs(timeline.gopro_audio_volume - 1.0) >= 0.005:
             cam_filters.append(f"volume={timeline.gopro_audio_volume:.3f}")
+        if vid_fade_in >= 0.05:
+            cam_filters.append(f"afade=t=in:st=0:d={vid_fade_in:.3f}")
+        if vid_fade_out >= 0.05 and video_dur > 0.2:
+            st_out = max(0.0, video_dur - vid_fade_out)
+            cam_filters.append(f"afade=t=out:st={st_out:.3f}:d={vid_fade_out:.3f}")
+        if intro_slate_s >= 0.05:
+            delay_ms = int(round(intro_slate_s * 1000.0))
+            cam_filters.append(f"adelay={delay_ms}|{delay_ms}")
+        if outro_slate_s >= 0.05:
+            cam_filters.append(f"apad=whole_dur={total_dur:.4f}")
         if cam_filters:
             filter_parts.append(f"[{curr_a}]{','.join(cam_filters)}[a_cam]")
             curr_a = "a_cam"
@@ -766,11 +803,13 @@ def build_ffmpeg_command(
             f"atrim=start={music.trim_in_s:.4f}:duration={music_dur:.4f}",
             "asetpts=PTS-STARTPTS",
         ]
-        if music.fade_in_s > 0.05:
-            fi = min(music.fade_in_s, music_dur * 0.45)
+        eff_music_in = max(music.fade_in_s, intro_outro.fade_in_s if intro_outro is not None else 0.0)
+        eff_music_out = max(music.fade_out_s, intro_outro.fade_out_s if intro_outro is not None else 0.0)
+        if eff_music_in > 0.05:
+            fi = min(eff_music_in, music_dur * 0.45)
             m_chain.append(f"afade=t=in:st=0:d={fi:.3f}")
-        if music.fade_out_s > 0.05 and music_dur > 0.2:
-            fo = min(music.fade_out_s, music_dur * 0.45)
+        if eff_music_out > 0.05 and music_dur > 0.2:
+            fo = min(eff_music_out, music_dur * 0.45)
             fo_st = max(0.0, music_dur - fo)
             m_chain.append(f"afade=t=out:st={fo_st:.3f}:d={fo:.3f}")
         if abs(music.volume - 1.0) >= 0.005:
@@ -788,20 +827,6 @@ def build_ffmpeg_command(
             curr_a = "a_out"
         else:
             curr_a = "a_music"
-
-    # 10b. Master audio fade-in / fade-out matching intro/outro fades
-    if any_out_audio and curr_a is not None and intro_outro is not None and intro_outro.has_fades() and total_dur > 0.2:
-        a_fades: List[str] = []
-        if intro_outro.fade_in_s >= 0.05:
-            eff_in = min(intro_outro.fade_in_s, total_dur * 0.45)
-            a_fades.append(f"afade=t=in:st=0:d={eff_in:.3f}")
-        if intro_outro.fade_out_s >= 0.05:
-            eff_out = min(intro_outro.fade_out_s, total_dur * 0.45)
-            st_out = max(0.0, total_dur - eff_out)
-            a_fades.append(f"afade=t=out:st={st_out:.3f}:d={eff_out:.3f}")
-        if a_fades:
-            filter_parts.append(f"[{curr_a}]{','.join(a_fades)}[a_faded]")
-            curr_a = "a_faded"
 
     cmd.extend(["-filter_complex", ";".join(filter_parts)])
     cmd.extend(["-map", f"[{curr_v}]"])
@@ -1071,6 +1096,8 @@ class VideoExporter:
 
         if has_overlay and renderer is not None:
             overlay_fps = max(1, int(settings.overlay_fps))
+            video_dur = self.timeline.total_duration()
+            intro_slate_s = self.timeline.intro_slate_duration()
             # Render 1 extra pad frame so overlay never runs short at clip end
             total_overlay_frames = max(1, int(math.ceil(total_dur * overlay_fps)) + 1)
             frame_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=16)
@@ -1081,7 +1108,8 @@ class VideoExporter:
                         if self._cancel_event.is_set() or proc.poll() is not None:
                             break
                         t_sec = frame_idx / float(overlay_fps)
-                        sample = self._sample_at_timeline(t_sec)
+                        ride_t = max(0.0, min(video_dur, t_sec - intro_slate_s))
+                        sample = self._sample_at_timeline(ride_t)
                         raw_bytes = renderer.render_region_bytes(
                             sample,
                             width,
@@ -1089,7 +1117,7 @@ class VideoExporter:
                             region=overlay_region,
                             intro_outro=intro_outro,
                             timeline_time_s=t_sec,
-                            total_duration_s=total_dur,
+                            total_duration_s=video_dur,
                         )
                         while not self._cancel_event.is_set() and proc.poll() is None:
                             try:
