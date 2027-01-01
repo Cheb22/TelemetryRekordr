@@ -108,15 +108,17 @@ def test_dynamic_encoder_parsing_and_vendor_specific_flags():
     assert names == ["h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox", "libx264"]
 
     nv = build_encoder_args("h264_nvenc", 16000)
-    assert "-cq" in nv and "p5" in nv
+    assert "-cq" in nv and "p4" in nv and "nv12" in nv
+    assert "p3" in build_encoder_args("h264_nvenc", 16000, quality_mode="compact")
+    assert "p5" in build_encoder_args("h264_nvenc", 16000, quality_mode="high")
 
     qsv = build_encoder_args("h264_qsv", 16000)
     assert "-global_quality" in qsv
-    assert "-cq" not in qsv and "p5" not in qsv
+    assert "-cq" not in qsv and "p4" not in qsv and "p5" not in qsv
 
     amf = build_encoder_args("h264_amf", 16000)
     assert "-quality" in amf and "vbr_peak" in amf
-    assert "-cq" not in amf and "p5" not in amf
+    assert "-cq" not in amf and "p4" not in amf and "p5" not in amf
 
     vt = build_encoder_args("h264_videotoolbox", 16000)
     assert "-allow_sw" in vt

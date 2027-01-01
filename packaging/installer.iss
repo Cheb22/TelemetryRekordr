@@ -2,7 +2,7 @@
 ; Run after `packaging\build.ps1` has generated `dist\CadenceCut\`
 
 #define MyAppName "CadenceCut"
-#define MyAppVersion "1.5.1"
+#define MyAppVersion "1.5.2"
 #define MyAppPublisher "CadenceCut"
 #define MyAppExeName "CadenceCut.exe"
 

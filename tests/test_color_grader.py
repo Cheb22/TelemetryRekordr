@@ -29,7 +29,8 @@ def test_color_preset_and_ffmpeg_filter_compilation():
     assert "eq=brightness=" in vf
     assert "contrast=1.120" in vf
     assert "saturation=1.180" in vf
-    assert "colorbalance=" in vf
+    assert "lutyuv=" in vf
+    assert "colorbalance=" not in vf
 
 
 def test_windows_path_escaping_for_lut3d():
@@ -38,7 +39,7 @@ def test_windows_path_escaping_for_lut3d():
 
     settings = ColorGradeSettings(lut_path=r"C:\luts\gopro_vibrant.cube")
     vf = build_video_filter(settings)
-    assert vf.startswith(r"lut3d=file='C\:/luts/gopro_vibrant.cube':interp=trilinear")
+    assert vf.startswith(r"lut3d=file='C\:/luts/gopro_vibrant.cube':interp=tetrahedral")
 
 
 def test_bundled_cube_luts_parse_and_grade_preview_array():
@@ -64,13 +65,15 @@ def test_bundled_cube_luts_parse_and_grade_preview_array():
 
 
 def test_alpine_cinema_preset_and_3d_lut():
-    """Verify Alpine Cinema attaches bundled alpine_cinema.cube (lifted slate shadows + warm olive foliage)."""
+    """Verify Alpine Cinema attaches bundled alpine_cinema.cube and bakes into a single-pass tetrahedral LUT."""
     settings = ColorGradeSettings()
     settings.apply_preset("alpine_cinema")
     assert settings.preset == "alpine_cinema"
     assert settings.lut_path is not None and settings.lut_path.endswith("alpine_cinema.cube")
     vf = build_video_filter(settings)
-    assert "lut3d=" in vf and "alpine_cinema.cube" in vf
+    assert "lut3d=" in vf and "alpine_cinema" in vf and "interp=tetrahedral" in vf
+    # Sliders should be baked into the single cached LUT pass (no extra eq/colorbalance ping-pong)
+    assert "eq=" not in vf and "colorbalance=" not in vf
 
     # Switching back to neutral clears bundled LUT
     settings.apply_preset("neutral")

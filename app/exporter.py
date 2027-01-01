@@ -174,7 +174,7 @@ class ExportSettings:
     preset_id: str = "youtube_1080p60"
     encoder_name: str = "libx264"
     quality_mode: str = "match_source"  # "match_source", "compact", "high"
-    overlay_fps: int = 15  # 10, 15, or 30
+    overlay_fps: int = 10  # 5, 10, 15, or 30
     use_hwaccel: bool = True
     auto_fallback_to_cpu: bool = True
     custom_width: Optional[int] = None
@@ -404,6 +404,7 @@ def build_ffmpeg_command(
     stabilization: Optional[StabilizationSettings] = None,
     stabilization_trf_map: Optional[Dict[int, Path]] = None,
     gyroflow_clip_map: Optional[Dict[int, Path]] = None,
+    overlay_region: Optional[Tuple[int, int, int, int]] = None,
 ) -> Tuple[List[str], int, int, float]:
     """Build a complete single-pass FFmpeg command line.
 
@@ -491,6 +492,19 @@ def build_ffmpeg_command(
     stab = stabilization if (stabilization is not None and stabilization.enabled) else None
     trf_map = stabilization_trf_map or {}
     gf_map = gyroflow_clip_map or {}
+    enc_profile = get_encoder_profile(export_settings.encoder_name)
+    color_filter = build_video_filter(color_settings)
+
+    # Resolve tight overlay bounding box so 4K HUDs don't pipe/blend empty transparent pixels
+    if has_overlay:
+        if overlay_region is not None:
+            ov_x, ov_y, ov_w, ov_h = overlay_region
+        elif layout is not None:
+            ov_x, ov_y, ov_w, ov_h = OverlayRenderer(layout).compute_overlay_bounds(width, height)
+        else:
+            ov_x, ov_y, ov_w, ov_h = (0, 0, width, height)
+    else:
+        ov_x, ov_y, ov_w, ov_h = (0, 0, width, height)
 
     cmd = [
         ffmpeg,
@@ -500,25 +514,33 @@ def build_ffmpeg_command(
         "pipe:2",
         "-stats_period",
         "0.25",
+        "-filter_complex_threads",
+        "0",
+        "-sws_flags",
+        "fast_bilinear",
     ]
     filter_parts: List[str] = []
 
-    # 1. Add primary clip inputs (seek with -ss/-t when using 2-pass vidstab so .trf frames match 1:1)
+    # 1. Add primary clip inputs using fast keyframe input seeking (-ss/-t before -i) whenever trimmed
     pre_trimmed_indices: set[int] = set()
     for seg in segs:
         if export_settings.use_hwaccel:
             cmd.extend(["-hwaccel", "auto"])
-        input_src = str(gf_map[seg.clip_index]) if seg.clip_index in gf_map else seg.clip.source_path
-        if (
+        clip = seg.clip
+        assert clip.out_point is not None
+        input_src = str(gf_map[seg.clip_index]) if seg.clip_index in gf_map else clip.source_path
+        src_dur = max(0.0, clip.media_info.duration)
+        is_trimmed = clip.in_point > 0.05 or (src_dur > 0.1 and clip.out_point < src_dur - 0.05)
+        is_vidstab = (
             seg.clip_index not in gf_map
             and stab is not None
             and stab.engine == "vidstab"
             and seg.clip_index in trf_map
-        ):
-            assert seg.clip.out_point is not None
-            dur_clip = max(0.1, seg.clip.out_point - seg.clip.in_point)
-            cmd.extend(["-ss", f"{max(0.0, seg.clip.in_point):.4f}", "-t", f"{dur_clip:.4f}"])
-            pre_trimmed_indices.add(seg.clip_index)
+        )
+        if is_trimmed or is_vidstab:
+            dur_clip = max(0.1, clip.out_point - clip.in_point)
+            cmd.extend(["-ss", f"{max(0.0, clip.in_point):.4f}", "-t", f"{dur_clip:.4f}"])
+        pre_trimmed_indices.add(seg.clip_index)
         cmd.extend(["-i", input_src])
 
     next_input_idx = len(segs)
@@ -542,7 +564,7 @@ def build_ffmpeg_command(
         music_idx = next_input_idx
         next_input_idx += 1
 
-    # 4. Optional raw RGBA overlay pipe on stdin
+    # 4. Optional raw RGBA overlay pipe on stdin (tight bounding box size ov_w x ov_h)
     overlay_idx: Optional[int] = None
     if has_overlay:
         cmd.extend(
@@ -552,7 +574,7 @@ def build_ffmpeg_command(
                 "-pix_fmt",
                 "rgba",
                 "-s",
-                f"{width}x{height}",
+                f"{ov_w}x{ov_h}",
                 "-r",
                 str(overlay_fps),
                 "-i",
@@ -562,7 +584,14 @@ def build_ffmpeg_command(
         overlay_idx = next_input_idx
         next_input_idx += 1
 
-    # 5. Per-clip trim, stabilization, speed, scale/crop, fps, timebase & audio prep
+    # 5. Per-clip stabilization, speed, scale/crop (only when needed), fps (only when needed) & audio prep
+    use_native_nv12 = (
+        enc_profile.vendor in ("nvidia", "intel")
+        and len(segs) == 1
+        and not color_filter
+    )
+    clip_pix_fmt = "nv12" if use_native_nv12 else "yuv420p"
+
     for seg in segs:
         i = seg.clip_index
         clip = seg.clip
@@ -575,17 +604,39 @@ def build_ffmpeg_command(
             stab_flt = build_stabilize_video_filter(stab, trf_path=trf_map.get(i))
             if stab_flt:
                 v_chain.append(stab_flt)
-        v_chain.extend(
-            [
-                f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}",
-                f"scale={width}:{height}:force_original_aspect_ratio=increase",
-                f"crop={width}:{height}",
-                "setsar=1",
-                f"fps={target_fps}",
-                "settb=AVTB",
-                "format=yuv420p",
-            ]
+
+        if abs(clip.speed - 1.0) >= 1e-4:
+            v_chain.append(f"setpts=(PTS-STARTPTS)/{clip.speed:.6f}")
+        else:
+            v_chain.append("setpts=PTS-STARTPTS")
+
+        needs_scale = (
+            (i in gf_map)
+            or (clip.media_info.width != width)
+            or (clip.media_info.height != height)
+            or (clip.media_info.rotation != 0)
         )
+        if needs_scale:
+            v_chain.extend(
+                [
+                    f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=bilinear",
+                    f"crop={width}:{height}",
+                    "setsar=1",
+                ]
+            )
+
+        needs_fps = (
+            len(segs) > 1
+            or abs(clip.speed - 1.0) >= 1e-4
+            or clip.media_info.fps <= 0.0
+            or abs(clip.media_info.fps - target_fps) >= 0.25
+        )
+        if needs_fps:
+            v_chain.append(f"fps={target_fps}")
+
+        if len(segs) > 1:
+            v_chain.append("settb=AVTB")
+        v_chain.append(f"format={clip_pix_fmt}")
         filter_parts.append(f"[{i}:v]{','.join(v_chain)}[v{i}]")
 
         if use_cam_audio:
@@ -632,7 +683,6 @@ def build_ffmpeg_command(
             curr_a = next_a
 
     # 7. Colour grading / 3D LUT on main video
-    color_filter = build_video_filter(color_settings)
     if color_filter:
         filter_parts.append(f"[{curr_v}]{color_filter}[v_graded]")
         curr_v = "v_graded"
@@ -655,7 +705,7 @@ def build_ffmpeg_command(
         pip_chain = [
             f"trim=start={trim_start:.4f}:end={trim_end:.4f}",
             f"setpts=PTS-STARTPTS+{pts_shift:.4f}/TB",
-            f"scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase",
+            f"scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase:flags=bilinear",
             f"crop={pip_w}:{pip_h}",
             f"fps={target_fps}",
         ]
@@ -674,10 +724,10 @@ def build_ffmpeg_command(
         )
         curr_v = "v_with_pip"
 
-    # 9. Composite RGBA telemetry overlay piped from stdin
+    # 9. Composite tight-bounded RGBA telemetry overlay piped from stdin
     if overlay_idx is not None:
         filter_parts.append(
-            f"[{curr_v}][{overlay_idx}:v]overlay=x=0:y=0:shortest=1:eof_action=repeat[v_out]"
+            f"[{curr_v}][{overlay_idx}:v]overlay=x={ov_x}:y={ov_y}:shortest=1:eof_action=repeat:format=auto[v_out]"
         )
         curr_v = "v_out"
 
@@ -858,6 +908,15 @@ class VideoExporter:
     ) -> ExportResult:
         preset = settings.resolved_preset()
         has_overlay = preset.mode == "overlay_only" or bool(self.layout.visible_gauges())
+        renderer = OverlayRenderer(layout=self.layout, series=self.series) if has_overlay else None
+        est_w, est_h = settings.resolved_dimensions(self.layout, self.timeline)
+        overlay_region: Optional[Tuple[int, int, int, int]] = None
+        if has_overlay and renderer is not None:
+            if preset.mode == "overlay_only":
+                overlay_region = (0, 0, est_w, est_h)
+            else:
+                overlay_region = renderer.compute_overlay_bounds(est_w, est_h)
+
         cmd, width, height, total_dur = build_ffmpeg_command(
             timeline=self.timeline,
             color_settings=self.color_settings,
@@ -868,6 +927,7 @@ class VideoExporter:
             stabilization=self.stabilization,
             stabilization_trf_map=self._trf_map,
             gyroflow_clip_map=self._gyroflow_clip_map,
+            overlay_region=overlay_region,
         )
 
         out_path = Path(settings.output_path)
@@ -971,12 +1031,11 @@ class VideoExporter:
 
         pipe_error: List[str] = []
 
-        if has_overlay:
+        if has_overlay and renderer is not None:
             overlay_fps = max(1, int(settings.overlay_fps))
             # Render 1 extra pad frame so overlay never runs short at clip end
             total_overlay_frames = max(1, int(math.ceil(total_dur * overlay_fps)) + 1)
-            frame_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=8)
-            renderer = OverlayRenderer(layout=self.layout, series=self.series)
+            frame_queue: queue.Queue[Optional[bytes]] = queue.Queue(maxsize=16)
 
             def _producer() -> None:
                 try:
@@ -985,7 +1044,9 @@ class VideoExporter:
                             break
                         t_sec = frame_idx / float(overlay_fps)
                         sample = self._sample_at_timeline(t_sec)
-                        raw_bytes = renderer.render_frame_bytes(sample, width, height)
+                        raw_bytes = renderer.render_region_bytes(
+                            sample, width, height, region=overlay_region
+                        )
                         while not self._cancel_event.is_set() and proc.poll() is None:
                             try:
                                 frame_queue.put(raw_bytes, timeout=0.1)

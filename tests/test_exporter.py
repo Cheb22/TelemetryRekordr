@@ -214,3 +214,82 @@ def test_live_streaming_pipe_export_and_hw_fallback(qapp, tmp_path: Path):
     ov_res = ov_exporter.run()
     assert ov_res.success is True, f"Overlay export failed: {ov_res.error_message}\n{ov_res.stderr_tail}"
     assert out_webm.is_file() and out_webm.stat().st_size > 500
+
+
+def test_v152_export_acceleration_optimizations(qapp):
+    """Verify tight overlay bbox, duplicate-frame caching, -ss/-t seek, no-op filter skip, and NVENC nv12."""
+    from app.overlay_renderer import OverlayRenderer
+    from app.fit_parser import TelemetrySample
+
+    # 1. Alpine Descent left-rail HUD should shrink 4K overlay width drastically & cache identical ticks
+    layout = GaugeLayout.default_16_9()
+    layout.apply_style_preset("alpine_descent")
+    renderer = OverlayRenderer(layout)
+    ox, oy, ow, oh = renderer.compute_overlay_bounds(3840, 2160)
+    assert ox % 2 == 0 and oy % 2 == 0 and ow % 2 == 0 and oh % 2 == 0
+    assert ow < 1600  # Left rail only — >2.4x smaller than full 3840 width
+
+    sample = TelemetrySample(
+        elapsed_s=12.0,
+        timestamp=1_700_000_012.0,
+        speed_mps=11.2,
+        power_w=310.0,
+        grade_pct=6.5,
+        altitude_m=1420.0,
+    )
+    b1 = renderer.render_region_bytes(sample, 3840, 2160, region=(ox, oy, ow, oh))
+    b2 = renderer.render_region_bytes(sample, 3840, 2160, region=(ox, oy, ow, oh))
+    assert len(b1) == ow * oh * 4
+    assert b1 is b2  # Exact cached object returned on duplicate 1 Hz telemetry tick
+
+    # 2. Single 4K30 clip trimmed [20..50s] exporting 4K30 on hevc_nvenc:
+    #    must use instant -ss/-t before -i, skip no-op scale/crop/fps, use tight overlay & nv12!
+    t0 = datetime(2026, 7, 1, 9, 0, 0, tzinfo=timezone.utc)
+    tl = Timeline()
+    tl.add_clip(
+        MediaInfo(
+            path="GX010001.MP4",
+            width=3840,
+            height=2160,
+            fps=30.0,
+            duration=120.0,
+            has_audio=True,
+            video_codec="hevc",
+            audio_codec="aac",
+            creation_time=t0,
+        )
+    )
+    tl.trim_clip(0, in_point=20.0, out_point=50.0)
+
+    exp = ExportSettings(
+        output_path="fast_4k.mp4",
+        preset_id="match_source_16_9",
+        encoder_name="hevc_nvenc",
+        quality_mode="match_source",
+        overlay_fps=10,
+    )
+    cmd, w, h, dur = build_ffmpeg_command(
+        tl,
+        ColorGradeSettings(),
+        exp,
+        layout=layout,
+        has_overlay=True,
+        ffmpeg_bin="ffmpeg",
+    )
+    assert (w, h) == (3840, 2160)
+    assert dur == pytest.approx(30.0, abs=0.1)
+    # Fast input seek before -i, multi-threaded filtergraph, tight overlay pipe size, NVENC p4 + nv12
+    assert "-filter_complex_threads" in cmd
+    assert "-ss" in cmd and cmd.index("-ss") < cmd.index("GX010001.MP4")
+    assert "-t" in cmd and cmd.index("-t") < cmd.index("GX010001.MP4")
+    assert f"{ow}x{oh}" in cmd
+    assert "-preset" in cmd and "p4" in cmd
+    assert "-pix_fmt" in cmd and "nv12" in cmd
+
+    fc = cmd[cmd.index("-filter_complex") + 1]
+    assert "trim=" not in fc
+    assert "scale=" not in fc  # No-op 4K->4K scale skipped!
+    assert "fps=" not in fc    # No-op 30->30 fps filter skipped!
+    assert "format=nv12" in fc
+    assert f"overlay=x={ox}:y={oy}:shortest=1" in fc
+

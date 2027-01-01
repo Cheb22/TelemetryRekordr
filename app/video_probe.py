@@ -589,11 +589,12 @@ def build_encoder_args(
     bufsize = maxrate * 2
 
     if profile.vendor == "nvidia":
+        nv_preset = "p3" if mode == "compact" else ("p5" if mode == "high" else "p4")
         args = [
             "-c:v",
             profile.name,
             "-preset",
-            "p5",
+            nv_preset,
             "-rc",
             "vbr",
             "-cq",
@@ -605,7 +606,7 @@ def build_encoder_args(
             "-bufsize",
             f"{bufsize}k",
             "-pix_fmt",
-            "yuv420p",
+            "nv12",
         ]
         if profile.codec_family == "hevc":
             args.extend(["-tag:v", "hvc1"])

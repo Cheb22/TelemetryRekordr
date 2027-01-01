@@ -938,9 +938,11 @@ class InspectorPanel(QTabWidget):
         form.addRow("Quality / Size:", self._combo_quality)
 
         self._combo_overlay_fps = QComboBox()
-        for fps in (10, 15, 30):
-            self._combo_overlay_fps.addItem(f"{fps} fps", fps)
-        self._combo_overlay_fps.setCurrentIndex(1)  # 15 fps default
+        self._combo_overlay_fps.addItem("5 fps (Ultra-Fast)", 5)
+        self._combo_overlay_fps.addItem("10 fps (Recommended)", 10)
+        self._combo_overlay_fps.addItem("15 fps (Smooth)", 15)
+        self._combo_overlay_fps.addItem("30 fps (Max)", 30)
+        self._combo_overlay_fps.setCurrentIndex(1)  # 10 fps default (10x FIT sensor rate)
         form.addRow("Overlay Rate:", self._combo_overlay_fps)
 
         self._chk_hwaccel = QCheckBox("Use -hwaccel auto decode")

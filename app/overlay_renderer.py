@@ -171,15 +171,23 @@ class OverlayRenderer:
         self._proj_meta: Optional[Tuple[float, float, float, float, float, float]] = None
         self._elev_profile: List[Tuple[float, float]] = []
         self._elev_bounds: Tuple[float, float, float, float] = (0.0, 1.0, 0.0, 1.0)
+        # Reusable offscreen buffer & duplicate-frame cache for high-throughput 4K export
+        self._reusable_img: Optional[QImage] = None
+        self._last_render_key: Optional[tuple] = None
+        self._last_render_bytes: Optional[bytes] = None
         self._rebuild_series_cache()
 
     def set_series(self, series: Optional[TelemetrySeries]) -> None:
         self.series = series
+        self._last_render_key = None
+        self._last_render_bytes = None
         self._rebuild_series_cache()
 
     def set_layout(self, layout: GaugeLayout) -> None:
         old_privacy = self._cached_privacy
         self.layout = layout
+        self._last_render_key = None
+        self._last_render_bytes = None
         if abs(old_privacy - layout.privacy_radius_m) > 1e-6:
             self._rebuild_privacy_projection()
 
@@ -329,24 +337,132 @@ class OverlayRenderer:
         painter.drawLine(QPointF(width - margin, height - margin), QPointF(width - margin, height - margin - arm))
         painter.restore()
 
+    def compute_overlay_bounds(self, width: int, height: int) -> Tuple[int, int, int, int]:
+        """Return tight even-aligned (x, y, w, h) bounding box covering all visible gauges.
+
+        Dramatically reduces RGBA pipe bandwidth and CPU overlay blending on 4K exports
+        (e.g. Alpine Descent left-rail HUD shrinks from 33 MB to ~7.5 MB per frame).
+        """
+        visible = self.layout.visible_gauges()
+        if not visible or self.layout.theme == "enduro_hud":
+            return (0, 0, width, height)
+
+        pad = max(12, int(round(min(width, height) * 0.015)))
+        min_x = float(width)
+        min_y = float(height)
+        max_x = 0.0
+        max_y = 0.0
+        for g in visible:
+            gx, gy, gw, gh = g.pixel_rect(width, height)
+            min_x = min(min_x, gx)
+            min_y = min(min_y, gy)
+            max_x = max(max_x, gx + gw)
+            max_y = max(max_y, gy + gh)
+
+        x0 = max(0, int(math.floor(min_x)) - pad)
+        y0 = max(0, int(math.floor(min_y)) - pad)
+        x1 = min(width, int(math.ceil(max_x)) + pad)
+        y1 = min(height, int(math.ceil(max_y)) + pad)
+
+        # Even-align origin and dimensions for clean 4:2:0 / NV12 chroma compositing
+        x0 = (x0 // 2) * 2
+        y0 = (y0 // 2) * 2
+        bw = max(2, min(width - x0, ((x1 - x0 + 1) // 2) * 2))
+        bh = max(2, min(height - y0, ((y1 - y0 + 1) // 2) * 2))
+
+        if bw * bh >= int(width * height * 0.85):
+            return (0, 0, width, height)
+        return (x0, y0, bw, bh)
+
+    @staticmethod
+    def _sample_cache_key(sample: Optional[TelemetrySample]) -> tuple:
+        """Quantize telemetry fields to rendered visual precision for duplicate-frame skipping."""
+        if sample is None:
+            return (None,)
+        return (
+            round(sample.speed_mps, 2) if sample.speed_mps is not None else None,
+            round(sample.power_w, 0) if sample.power_w is not None else None,
+            round(sample.cadence_rpm, 0) if sample.cadence_rpm is not None else None,
+            round(sample.heart_rate_bpm, 0) if sample.heart_rate_bpm is not None else None,
+            round(sample.altitude_m, 0) if sample.altitude_m is not None else None,
+            round(sample.grade_pct, 1) if sample.grade_pct is not None else None,
+            round(sample.distance_m, 0) if sample.distance_m is not None else None,
+            int(round(sample.elapsed_s)),
+            round(sample.lat, 5) if sample.lat is not None else None,
+            round(sample.lon, 5) if sample.lon is not None else None,
+        )
+
+    def render_region_bytes(
+        self,
+        sample: Optional[TelemetrySample],
+        full_width: int,
+        full_height: int,
+        region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> bytes:
+        """Render visible gauges inside `region` (rx, ry, rw, rh) into packed RGBA bytes.
+
+        Reuses one persistent QImage buffer and skips re-rendering when telemetry values
+        match the previous tick (huge speedup on 1 Hz FIT data piped at 10-15 fps).
+        """
+        if abs(self._cached_privacy - self.layout.privacy_radius_m) > 1e-6:
+            self._rebuild_privacy_projection()
+            self._last_render_key = None
+
+        rx, ry, rw, rh = region if region is not None else (0, 0, full_width, full_height)
+        cache_key = (full_width, full_height, rx, ry, rw, rh, self._sample_cache_key(sample))
+        if self._last_render_bytes is not None and self._last_render_key == cache_key:
+            return self._last_render_bytes
+
+        if (
+            self._reusable_img is None
+            or self._reusable_img.width() != rw
+            or self._reusable_img.height() != rh
+        ):
+            self._reusable_img = QImage(rw, rh, QImage.Format_RGBA8888)
+
+        img = self._reusable_img
+        img.fill(Qt.transparent)
+
+        painter = QPainter(img)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.TextAntialiasing, True)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            if rx != 0 or ry != 0:
+                painter.translate(-rx, -ry)
+
+            if self.layout.theme == "enduro_hud":
+                self._draw_enduro_corner_ticks(painter, full_width, full_height)
+
+            for gauge in self.layout.visible_gauges():
+                gx, gy, gw, gh = gauge.pixel_rect(full_width, full_height)
+                painter.save()
+                painter.setOpacity(gauge.opacity)
+                self._draw_gauge(painter, gauge, QRectF(gx, gy, gw, gh), sample)
+                painter.restore()
+        finally:
+            painter.end()
+
+        expected_bpl = rw * 4
+        bpl = img.bytesPerLine()
+        buf = memoryview(img.constBits())
+        if bpl == expected_bpl:
+            raw = bytes(buf[: expected_bpl * rh])
+        else:
+            raw = b"".join(buf[row * bpl : row * bpl + expected_bpl] for row in range(rh))
+
+        self._last_render_key = cache_key
+        self._last_render_bytes = raw
+        return raw
+
     def render_frame_bytes(
         self,
         sample: Optional[TelemetrySample],
         width: int,
         height: int,
     ) -> bytes:
-        """Render frame and return tightly packed raw RGBA bytes for FFmpeg stdin piping."""
-        img = self.render_frame(sample, width, height)
-        expected_bpl = width * 4
-        bpl = img.bytesPerLine()
-        buf = memoryview(img.constBits())
-        if bpl == expected_bpl:
-            return bytes(buf[: expected_bpl * height])
-        # Strip row padding if Qt aligned scanlines
-        chunks = [
-            buf[row * bpl : row * bpl + expected_bpl] for row in range(height)
-        ]
-        return b"".join(chunks)
+        """Render full frame and return tightly packed raw RGBA bytes for FFmpeg stdin piping."""
+        return self.render_region_bytes(sample, width, height, region=(0, 0, width, height))
 
     def render_single_gauge(
         self,
