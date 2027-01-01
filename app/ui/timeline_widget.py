@@ -69,7 +69,7 @@ class TimelineTrackCanvas(QWidget):
         self.update()
 
     def set_playhead(self, t: float) -> None:
-        total = max(0.0, self._timeline.output_duration())
+        total = max(0.0, self._timeline.total_duration())
         self._playhead = max(0.0, min(t, total))
         self.update()
 
@@ -92,11 +92,11 @@ class TimelineTrackCanvas(QWidget):
         return max(40.0, float(self.width()) - 24.0)
 
     def _time_to_x(self, t: float) -> float:
-        total = max(0.1, self._timeline.output_duration())
+        total = max(0.1, self._timeline.total_duration())
         return self._pad_left() + (t / total) * self._usable_width()
 
     def _x_to_time(self, x: float) -> float:
-        total = max(0.0, self._timeline.output_duration())
+        total = max(0.0, self._timeline.total_duration())
         if total <= 0.0:
             return 0.0
         frac = (x - self._pad_left()) / self._usable_width()
@@ -112,10 +112,7 @@ class TimelineTrackCanvas(QWidget):
         p.setPen(QPen(QColor("#1f283d"), 1.0))
         p.drawLine(0, RULER_H, self.width(), RULER_H)
 
-        video_dur = self._timeline.total_duration()
-        intro_off = self._timeline.intro_slate_duration()
-        outro_off = self._timeline.outro_slate_duration()
-        total = self._timeline.output_duration()
+        total = self._timeline.total_duration()
         segs = self._timeline.segments()
 
         if not segs or total <= 0.0:
@@ -142,9 +139,9 @@ class TimelineTrackCanvas(QWidget):
             p.setPen(QColor("#8da2c8"))
             p.drawText(QRectF(tx - 24, 2, 52, RULER_H - 8), Qt.AlignCenter, _fmt_tc(t))
 
-        # Draw highlight markers on ruler (shifted by intro logo slate)
+        # Draw highlight markers on ruler
         for hl in self._highlights:
-            hx = self._time_to_x(intro_off + hl.timeline_time_s)
+            hx = self._time_to_x(hl.timeline_time_s)
             color = (
                 QColor("#facc15")
                 if hl.marker.kind == "peak_power"
@@ -160,28 +157,14 @@ class TimelineTrackCanvas(QWidget):
             ]
             p.drawPolygon(diamond)
 
+        # Draw clips
         clip_font = QFont()
         clip_font.setFamilies(["Inter", "Space Grotesk", "Segoe UI Variable Text", "Segoe UI"])
         clip_font.setPointSize(8)
         clip_font.setBold(True)
-
-        # Draw optional Start Logo Slate BEFORE Clip 1
-        if intro_off > 0.05:
-            sx1 = self._time_to_x(0.0)
-            sx2 = self._time_to_x(intro_off)
-            srect = QRectF(sx1, TRACK_TOP, max(18.0, sx2 - sx1), TRACK_H)
-            p.fillRect(srect, QColor("#1e1b4b"))
-            p.setPen(QPen(QColor("#818cf8"), 1.5))
-            p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(srect, 6.0, 6.0)
-            p.setFont(clip_font)
-            p.setPen(QColor("#e0e7ff"))
-            p.drawText(srect, Qt.AlignCenter, f"LOGO\n{intro_off:.1f}s")
-
-        # Draw clips (shifted by intro_off)
         for seg in segs:
-            x1 = self._time_to_x(intro_off + seg.timeline_start)
-            x2 = self._time_to_x(intro_off + seg.timeline_end)
+            x1 = self._time_to_x(seg.timeline_start)
+            x2 = self._time_to_x(seg.timeline_end)
             rect = QRectF(x1, TRACK_TOP, max(12.0, x2 - x1), TRACK_H)
 
             is_sel = seg.clip_index == self._selected_index
@@ -228,19 +211,6 @@ class TimelineTrackCanvas(QWidget):
                 p.drawRoundedRect(QRectF(rect.left(), rect.top() + 8, 4.0, rect.height() - 16), 2.0, 2.0)
                 p.drawRoundedRect(QRectF(rect.right() - 4.0, rect.top() + 8, 4.0, rect.height() - 16), 2.0, 2.0)
 
-        # Draw optional End Logo Slate AFTER the final clip
-        if outro_off > 0.05:
-            ex1 = self._time_to_x(intro_off + video_dur)
-            ex2 = self._time_to_x(total)
-            erect = QRectF(ex1, TRACK_TOP, max(18.0, ex2 - ex1), TRACK_H)
-            p.fillRect(erect, QColor("#1e1b4b"))
-            p.setPen(QPen(QColor("#818cf8"), 1.5))
-            p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(erect, 6.0, 6.0)
-            p.setFont(clip_font)
-            p.setPen(QColor("#e0e7ff"))
-            p.drawText(erect, Qt.AlignCenter, f"LOGO\n{outro_off:.1f}s")
-
         # Draw playhead needle
         px = self._time_to_x(self._playhead)
         p.setPen(QPen(QColor("#f43f5e"), 2.0))
@@ -255,17 +225,15 @@ class TimelineTrackCanvas(QWidget):
         if event.button() != Qt.LeftButton:
             return
         pos = event.position()
-        intro_off = self._timeline.intro_slate_duration()
 
         # Check highlight marker click on ruler
         if pos.y() <= RULER_H:
             for hl in self._highlights:
-                out_t = intro_off + hl.timeline_time_s
-                hx = self._time_to_x(out_t)
+                hx = self._time_to_x(hl.timeline_time_s)
                 if abs(pos.x() - hx) <= 7.0:
-                    self.set_playhead(out_t)
+                    self.set_playhead(hl.timeline_time_s)
                     self.playhead_changed.emit(self._playhead)
-                    self.highlight_clicked.emit(out_t, hl.marker.label)
+                    self.highlight_clicked.emit(hl.timeline_time_s, hl.marker.label)
                     return
 
             self._dragging_playhead = True
@@ -278,8 +246,8 @@ class TimelineTrackCanvas(QWidget):
         segs = self._timeline.segments()
         if TRACK_TOP <= pos.y() <= TRACK_TOP + TRACK_H:
             for seg in segs:
-                x1 = self._time_to_x(intro_off + seg.timeline_start)
-                x2 = self._time_to_x(intro_off + seg.timeline_end)
+                x1 = self._time_to_x(seg.timeline_start)
+                x2 = self._time_to_x(seg.timeline_end)
                 if x1 - 4 <= pos.x() <= x2 + 4:
                     self._selected_index = seg.clip_index
                     self.clip_selected.emit(seg.clip_index)
@@ -299,15 +267,9 @@ class TimelineTrackCanvas(QWidget):
                     self.set_playhead(t)
                     self.playhead_changed.emit(t)
                     return
-            # Clicking on Start/End Logo slate scrubs playhead right into the logo slate!
-            self._dragging_playhead = True
-            t = self._x_to_time(pos.x())
-            self.set_playhead(t)
-            self.playhead_changed.emit(t)
 
     def mouseMoveEvent(self, event) -> None:
         pos = event.position()
-        intro_off = self._timeline.intro_slate_duration()
         if self._dragging_playhead:
             t = self._x_to_time(pos.x())
             self.set_playhead(t)
@@ -319,14 +281,14 @@ class TimelineTrackCanvas(QWidget):
             seg = segs[self._trim_clip_index]
             clip = seg.clip
             assert clip.out_point is not None
-            vid_t = self._x_to_time(pos.x()) - intro_off
+            t = self._x_to_time(pos.x())
             if self._dragging_trim == "left":
-                delta_out = vid_t - seg.timeline_start
+                delta_out = t - seg.timeline_start
                 new_in = clip.in_point + delta_out * clip.speed
                 new_in = max(0.0, min(new_in, clip.out_point - 0.2))
                 self.clip_trimmed.emit(self._trim_clip_index, new_in, clip.out_point)
             elif self._dragging_trim == "right":
-                delta_out = vid_t - seg.timeline_start
+                delta_out = t - seg.timeline_start
                 new_out = clip.in_point + delta_out * clip.speed
                 new_out = max(clip.in_point + 0.2, min(new_out, clip.media_info.duration))
                 self.clip_trimmed.emit(self._trim_clip_index, clip.in_point, new_out)
@@ -335,9 +297,8 @@ class TimelineTrackCanvas(QWidget):
         # Update hover tooltip for highlight markers & resize cursor
         if pos.y() <= RULER_H:
             for hl in self._highlights:
-                out_t = intro_off + hl.timeline_time_s
-                if abs(pos.x() - self._time_to_x(out_t)) <= 7.0:
-                    self.setToolTip(f"{hl.marker.label} @ {_fmt_tc(out_t)}")
+                if abs(pos.x() - self._time_to_x(hl.timeline_time_s)) <= 7.0:
+                    self.setToolTip(f"{hl.marker.label} @ {_fmt_tc(hl.timeline_time_s)}")
                     self.setCursor(Qt.PointingHandCursor)
                     return
         self.setToolTip("")
@@ -609,7 +570,7 @@ class TimelineWidget(QWidget):
                 self._lbl_pip_name.setStyleSheet("color: #64748b;")
 
             self._lbl_timecode.setText(
-                f"{_fmt_tc(self.track_canvas._playhead)} / {_fmt_tc(self._timeline.output_duration())}"
+                f"{_fmt_tc(self.track_canvas._playhead)} / {_fmt_tc(self._timeline.total_duration())}"
             )
             self.track_canvas.update()
         finally:
@@ -620,7 +581,7 @@ class TimelineWidget(QWidget):
         self.play_toggled.emit(checked)
 
     def _on_canvas_playhead(self, t: float) -> None:
-        self._lbl_timecode.setText(f"{_fmt_tc(t)} / {_fmt_tc(self._timeline.output_duration())}")
+        self._lbl_timecode.setText(f"{_fmt_tc(t)} / {_fmt_tc(self._timeline.total_duration())}")
         self.playhead_changed.emit(t)
 
     def _on_clip_selected(self, idx: int) -> None:
@@ -659,8 +620,7 @@ class TimelineWidget(QWidget):
         self.timeline_modified.emit()
 
     def _on_split(self) -> None:
-        vid_t = self.track_canvas._playhead - self._timeline.intro_slate_duration()
-        res = self._timeline.split_clip_at(vid_t)
+        res = self._timeline.split_clip_at(self.track_canvas._playhead)
         if res is not None:
             self.refresh()
             self.timeline_modified.emit()

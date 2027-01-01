@@ -332,29 +332,20 @@ def test_highlights_medium_presets_fades_and_start_end_logos(qapp: QApplication,
     img_e.fill(QColor(30, 180, 255, 255))
     assert img_e.save(str(logo_end))
 
-    # 3. Verify dedicated pre-video Start Logo slate -> Fade -> Video -> Fade -> post-video End Logo slate
-    #    With 2.0s intro logo + 20.0s video + 3.0s outro logo = 25.0s total output!
+    # 3. Verify IntroOutroSettings alpha curves and OverlayRenderer start/middle/end rendering
     io = IntroOutroSettings(
         fade_in_s=2.0,
         fade_out_s=3.0,
         intro_logo_path=str(logo_start),
         outro_logo_path=str(logo_end),
     )
-    assert io.intro_slate_s() == pytest.approx(2.0)
-    assert io.outro_slate_s() == pytest.approx(3.0)
-    # Start logo plays [0..2.0s] BEFORE video starts; HUD is hidden (0.0) & video is black (1.0)
     assert io.intro_logo_alpha_at(1.0, 20.0) > 0.9
-    assert io.hud_alpha_at(1.0, 20.0) == 0.0
-    assert io.video_black_opacity_at(1.0, 20.0) == pytest.approx(1.0)
-    # Middle of ride video [output_t = 12.0s -> vid_t = 10.0s]: both logos off, HUD full, video bright
-    assert io.intro_logo_alpha_at(12.0, 20.0) == 0.0
-    assert io.outro_logo_alpha_at(12.0, 20.0) == 0.0
-    assert io.hud_alpha_at(12.0, 20.0) == pytest.approx(1.0)
-    assert io.video_black_opacity_at(12.0, 20.0) == pytest.approx(0.0)
-    # End logo plays [22.0..25.0s] AFTER video fades out; HUD hidden & video black
-    assert io.outro_logo_alpha_at(23.5, 20.0) > 0.9
-    assert io.hud_alpha_at(23.5, 20.0) == 0.0
-    assert io.video_black_opacity_at(23.5, 20.0) == pytest.approx(1.0)
+    assert io.intro_logo_alpha_at(10.0, 20.0) == 0.0
+    assert io.outro_logo_alpha_at(10.0, 20.0) == 0.0
+    assert io.outro_logo_alpha_at(18.5, 20.0) > 0.9
+    assert io.video_black_opacity_at(0.0, 20.0) == pytest.approx(1.0)
+    assert io.video_black_opacity_at(10.0, 20.0) == pytest.approx(0.0)
+    assert io.video_black_opacity_at(20.0, 20.0) == pytest.approx(1.0)
 
     layout = GaugeLayout.default_16_9()
     renderer = OverlayRenderer(layout)
@@ -362,42 +353,11 @@ def test_highlights_medium_presets_fades_and_start_end_logos(qapp: QApplication,
     assert renderer.compute_overlay_bounds(640, 360, intro_outro=io) == (0, 0, 640, 360)
 
     b_intro = renderer.render_bumper_image(320, 180, io, timeline_time_s=1.0, total_duration_s=20.0)
-    b_mid = renderer.render_bumper_image(320, 180, io, timeline_time_s=12.0, total_duration_s=20.0)
-    b_outro = renderer.render_bumper_image(320, 180, io, timeline_time_s=23.5, total_duration_s=20.0)
+    b_mid = renderer.render_bumper_image(320, 180, io, timeline_time_s=10.0, total_duration_s=20.0)
+    b_outro = renderer.render_bumper_image(320, 180, io, timeline_time_s=18.5, total_duration_s=20.0)
     assert b_intro is not None and b_intro.pixelColor(160, 90).red() > 200
     assert b_mid is None
     assert b_outro is not None and b_outro.pixelColor(160, 90).blue() > 200
-
-    # 3b. Verify Strava 30s Highlights budgets intro+outro slates inside the 30s total limit
-    start_ts = 1700000000.0
-    series = _make_action_ride_series(duration_s=150, start_ts=start_ts)
-    tl_full = Timeline()
-    tl_full.add_clip(
-        MediaInfo(
-            path="/fake/GX010055.MP4",
-            width=3840,
-            height=2160,
-            fps=30.0,
-            duration=150.0,
-            has_audio=True,
-            video_codec="hevc",
-            creation_time=datetime.fromtimestamp(start_ts, tz=timezone.utc),
-        )
-    )
-    branded_cfg = HighlightReelConfig(
-        medium="strava_30s",
-        target_duration_s=30.0,
-        cut_duration_s=3.0,
-        fade_in_s=2.0,
-        fade_out_s=2.0,
-        intro_logo_path=str(logo_start),
-        outro_logo_path=str(logo_end),
-    )
-    branded_res = generate_highlights_reel(tl_full, series=series, config=branded_cfg)
-    assert branded_res.timeline.intro_slate_duration() == pytest.approx(2.0)
-    assert branded_res.timeline.outro_slate_duration() == pytest.approx(2.0)
-    assert 27.0 <= branded_res.timeline.output_duration() <= 31.0
-    assert 23.0 <= branded_res.timeline.total_duration() <= 27.0
 
     # 4. Verify UI medium selector updates length/aspect/button and feeds fades + logos into Timeline
     win = MainWindow()
@@ -423,7 +383,7 @@ def test_highlights_medium_presets_fades_and_start_end_logos(qapp: QApplication,
         win.close()
         qapp.processEvents()
 
-    # 5. Verify FFmpeg filtergraph & live export produce exact 2s intro slate + 6s video + 3s outro slate = 11.0s!
+    # 5. Verify FFmpeg filtergraph & live export with video+audio fades and start/end logos
     if has_ffmpeg():
         src_vid = tmp_path / "ride_src.mp4"
         subprocess.run(
@@ -466,21 +426,14 @@ def test_highlights_medium_presets_fades_and_start_end_logos(qapp: QApplication,
             custom_height=180,
             custom_fps=15,
         )
-        cmd, _, _, out_dur = build_ffmpeg_command(tl, ColorGradeSettings(), exp_cfg, layout=layout, has_overlay=True)
-        assert out_dur == pytest.approx(11.0, abs=0.2)
+        cmd, _, _, _ = build_ffmpeg_command(tl, ColorGradeSettings(), exp_cfg, layout=layout, has_overlay=True)
         fc = cmd[cmd.index("-filter_complex") + 1]
         assert "fade=t=in:st=0:d=" in fc
         assert "fade=t=out:st=" in fc
-        assert "color=c=black:" in fc
-        assert "v_intro_slate" in fc and "v_outro_slate" in fc
-        assert "concat=n=3:v=1:a=0[v_slated]" in fc
-        assert "adelay=2000|2000" in fc
         assert "afade=t=in:st=0:d=" in fc
         assert "afade=t=out:st=" in fc
 
         res = VideoExporter(tl, layout, ColorGradeSettings(), exp_cfg).run()
         assert res.success, f"Branded highlights export failed: {res.error_message}\n{res.stderr_tail}"
         assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
-        out_info = probe_video(out_mp4)
-        assert out_info.duration == pytest.approx(11.0, abs=0.4)
 

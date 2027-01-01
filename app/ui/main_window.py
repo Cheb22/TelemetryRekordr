@@ -333,7 +333,7 @@ class MainWindow(QMainWindow):
         clips = len(self.project.timeline.clips)
         fit_txt = Path(self.project.fit_path).name if self.project.fit_path else "No .fit"
         self.statusBar().showMessage(
-            f"{ff_state}  |  Clips: {clips}  |  Duration: {self.project.timeline.output_duration():.1f}s  |  FIT: {fit_txt}"
+            f"{ff_state}  |  Clips: {clips}  |  Duration: {self.project.timeline.total_duration():.1f}s  |  FIT: {fit_txt}"
         )
 
     # ------------------------------------------------------------------
@@ -469,16 +469,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Playback, Scrubbing & Off-Thread Preview
     # ------------------------------------------------------------------
-    def _video_time_at_playhead(self) -> float:
-        """Convert output playhead time (including pre-video Start Logo slate) to ride video time."""
-        return self._playhead - self.project.timeline.intro_slate_duration()
-
     def _sample_at_playhead(self) -> Optional[TelemetrySample]:
         if self.series is None:
             return None
-        vid_dur = self.project.timeline.total_duration()
-        vid_t = max(0.0, min(vid_dur, self._video_time_at_playhead()))
-        mapping = self.project.timeline.map_timeline_time(vid_t)
+        mapping = self.project.timeline.map_timeline_time(self._playhead)
         if mapping is not None and mapping.source_utc is not None:
             return self.series.sample_at_utc(
                 mapping.source_utc,
@@ -486,7 +480,7 @@ class MainWindow(QMainWindow):
                 smoothing=self.project.active_layout.smoothing,
             )
         return self.series.sample_at(
-            vid_t + self.project.timeline.telemetry_offset_s,
+            self._playhead + self.project.timeline.telemetry_offset_s,
             smoothing=self.project.active_layout.smoothing,
         )
 
@@ -532,25 +526,18 @@ class MainWindow(QMainWindow):
         self._launch_scrub_decode()
 
     def _launch_scrub_decode(self) -> None:
-        vid_dur = self.project.timeline.total_duration()
-        vid_t = self._video_time_at_playhead()
-        # Playhead is on the dedicated black Start Logo or End Logo slate
-        if vid_t < 0.0 or vid_t > vid_dur:
-            self.preview_canvas.set_video_frames(None, None)
-            return
-
-        mapping = self.project.timeline.map_timeline_time(vid_t)
+        mapping = self.project.timeline.map_timeline_time(self._playhead)
         if mapping is None:
             return
 
         pip_info = None
         pip = self.project.timeline.pip_clip
         if pip is not None and pip.enabled:
-            pip_t = pip.source_time_at(vid_t)
+            pip_t = pip.source_time_at(self._playhead)
             if pip_t is not None:
                 pip_info = (pip, pip_t)
 
-        transition_blend = self.project.timeline.transition_at(vid_t)
+        transition_blend = self.project.timeline.transition_at(self._playhead)
 
         self._decode_req_id += 1
         req_id = self._decode_req_id
@@ -592,23 +579,23 @@ class MainWindow(QMainWindow):
             self._stop_preview_stream()
             return
 
-        total_out = self.project.timeline.output_duration()
-        if total_out <= 0.0 and self.series is None:
+        total_vid = self.project.timeline.total_duration()
+        if total_vid <= 0.0 and self.series is None:
             self.timeline_widget.set_playing(False)
             self.preview_canvas.set_playing_state(False)
             return
 
         # Restart from 0 if playhead is at the very end
-        if total_out > 0.0 and self._playhead >= total_out - 0.1:
+        if total_vid > 0.0 and self._playhead >= total_vid - 0.1:
             self._playhead = 0.0
             self.timeline_widget.set_playhead(0.0)
 
         # Overlay-only playback (no video clips or transparent mode) uses timer
-        if self._transparent_preview or total_out <= 0.0 or not has_ffmpeg():
+        if self._transparent_preview or total_vid <= 0.0 or not has_ffmpeg():
             self._play_timer.start()
             return
 
-        # Real-time streaming FFmpeg preview playback with slates, clips, speeds, transitions, stabilization & PiP
+        # Real-time streaming FFmpeg preview playback with clips, speeds, transitions, stabilization & PiP
         self._stop_preview_stream()
         pw, ph = self.preview_canvas.preview_size
         stream = PreviewStreamThread(
@@ -647,7 +634,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Preview playback error: {message}", 6000)
 
     def _on_playback_tick(self) -> None:
-        total = self.project.timeline.output_duration()
+        total = self.project.timeline.total_duration()
         if total <= 0.0 and self.series is not None:
             total = self.series.duration_s
         if total <= 0.0:
@@ -971,13 +958,7 @@ class MainWindow(QMainWindow):
 
     def _on_intro_outro_changed(self, intro_outro) -> None:
         self.project.timeline.intro_outro = intro_outro
-        total = self.project.timeline.output_duration()
-        self._playhead = max(0.0, min(self._playhead, total))
-        self.timeline_widget.set_playhead(self._playhead)
-        self.timeline_widget.refresh()
-        self._request_preview_refresh()
-        self._update_status_bar()
-        self._refresh_size_estimate()
+        self._refresh_overlays_and_sync_map()
 
     def _on_style_preset_applied(self, theme_id: str) -> None:
         self.project.sync_shared_layout_settings()
@@ -1036,7 +1017,7 @@ class MainWindow(QMainWindow):
             self._stop_preview_stream()
             self.timeline_widget.set_playing(False)
             self.preview_canvas.set_playing_state(False)
-        total = self.project.timeline.output_duration()
+        total = self.project.timeline.total_duration()
         self._playhead = max(0.0, min(self._playhead, total))
         self.timeline_widget.set_playhead(self._playhead)
         self.timeline_widget.refresh()

@@ -490,18 +490,6 @@ def generate_highlights_reel(
     xfade = float(cfg.transition_duration) if cfg.transition != "none" else 0.0
     xfade = min(xfade, cut_dur * 0.35)
 
-    # Pre-build IntroOutroSettings so logo slates before/after the video are budgeted inside target_dur
-    intro_outro = IntroOutroSettings(
-        fade_in_s=cfg.fade_in_s,
-        fade_out_s=cfg.fade_out_s,
-        intro_logo_path=cfg.intro_logo_path,
-        outro_logo_path=cfg.outro_logo_path,
-        logo_duration_s=max(2.0, cfg.fade_in_s, cfg.fade_out_s),
-        logo_scale=cfg.logo_scale,
-    )
-    slate_budget_s = intro_outro.intro_slate_s() + intro_outro.outro_slate_s()
-    video_target_dur = max(4.0, target_dur - slate_budget_s)
-
     # 1. Score action across all clips
     used_telemetry = False
     scored: List[_ScoredSample] = []
@@ -555,9 +543,9 @@ def generate_highlights_reel(
         clip_bounds[seg.clip_index] = (lo, hi)
         total_avail += max(0.0, hi - lo)
 
-    # Effective duration per added cut (accounting for transition overlap & pre/post logo slates)
+    # Effective duration per added cut (accounting for transition overlap)
     eff_step = max(0.8, cut_dur - xfade)
-    effective_target = min(video_target_dur, total_avail)
+    effective_target = min(target_dur, total_avail)
     desired_cuts = max(1, int(round((effective_target + xfade) / eff_step)))
     desired_cuts = max(1, min(desired_cuts, max(1, int(total_avail // max(1.2, cut_dur * 0.6)))))
 
@@ -635,6 +623,14 @@ def generate_highlights_reel(
         selected_moments.sort(key=lambda m: m.score, reverse=True)
 
     # 3. Assemble the quick-cut highlights Timeline with intro/outro fades & logos
+    intro_outro = IntroOutroSettings(
+        fade_in_s=cfg.fade_in_s,
+        fade_out_s=cfg.fade_out_s,
+        intro_logo_path=cfg.intro_logo_path,
+        outro_logo_path=cfg.outro_logo_path,
+        logo_duration_s=max(2.0, cfg.fade_in_s, cfg.fade_out_s),
+        logo_scale=cfg.logo_scale,
+    )
     reel = Timeline(
         telemetry_offset_s=timeline.telemetry_offset_s,
         gopro_audio_volume=timeline.gopro_audio_volume,
@@ -661,17 +657,17 @@ def generate_highlights_reel(
             )
         )
 
-    # Fine-tune final clip duration slightly if we overshot video_target_dur
-    cur_vid = reel.total_duration()
-    if cur_vid > video_target_dur + 0.4 and reel.clips:
-        excess = cur_vid - video_target_dur
+    # Fine-tune final clip duration slightly if we overshot target_dur
+    cur_total = reel.total_duration()
+    if cur_total > target_dur + 0.4 and reel.clips:
+        excess = cur_total - target_dur
         last_clip = reel.clips[-1]
         assert last_clip.out_point is not None
         min_keep = max(1.2, xfade + 0.5)
         if (last_clip.out_point - last_clip.in_point) - excess >= min_keep:
             last_clip.out_point = round(last_clip.out_point - excess, 3)
 
-    final_dur = reel.output_duration()
+    final_dur = reel.total_duration()
     # Top 3 distinct highlight badges for status summary
     top_labels: List[str] = []
     for m in sorted(selected_moments, key=lambda x: x.score, reverse=True):

@@ -183,40 +183,11 @@ def build_preview_stream_command(
     if not segs:
         raise ValueError("Cannot stream preview: timeline has no clips.")
 
-    video_dur = timeline.total_duration()
-    intro_slate_s = timeline.intro_slate_duration()
-    outro_slate_s = timeline.outro_slate_duration()
-    total_out_dur = timeline.output_duration()
-    start_out = max(0.0, min(float(start_time_s), max(0.0, total_out_dur - 0.05)))
-    remaining_dur = max(0.05, total_out_dur - start_out)
+    total_dur = timeline.total_duration()
+    start_t = max(0.0, min(float(start_time_s), max(0.0, total_dur - 0.05)))
+    remaining_dur = max(0.05, total_dur - start_t)
 
-    rem_intro = max(0.0, intro_slate_s - start_out)
-    start_t = max(0.0, start_out - intro_slate_s)
-    rem_vid = max(0.0, video_dur - start_t)
-    outro_elapsed = max(0.0, start_out - (intro_slate_s + video_dur))
-    rem_outro = max(0.0, outro_slate_s - outro_elapsed)
-
-    # If playhead is already inside the post-video End Logo slate, stream pure black for remaining_dur
-    if rem_vid <= 0.02:
-        cmd_black = [
-            ffmpeg_bin or get_ffmpeg_path(),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            f"color=c=black:s={w}x{h}:r={target_fps}:d={remaining_dur:.4f}",
-            "-an",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "pipe:1",
-        ]
-        return (cmd_black, w, h, remaining_dur)
-
-    # Select clips still active after video start_t
+    # Select clips still active after start_t
     active = [seg for seg in segs if seg.timeline_end > start_t + 0.02]
     if not active:
         active = [segs[-1]]
@@ -361,26 +332,6 @@ def build_preview_stream_command(
             f":enable='between(t,{pts_shift:.4f},{pts_shift + pip_span:.4f})'[v_with_pip]"
         )
         curr_v = "v_with_pip"
-
-    # Prepend/append dedicated black slates so Play previews Logo > Fade > Video > Fade > Logo
-    if rem_intro >= 0.04 or rem_outro >= 0.04:
-        filter_parts.append(
-            f"[{curr_v}]fps={target_fps},setsar=1,settb=AVTB,setpts=PTS-STARTPTS,format=yuv420p[v_prev_main]"
-        )
-        slate_parts: List[str] = []
-        if rem_intro >= 0.04:
-            filter_parts.append(
-                f"color=c=black:s={w}x{h}:r={target_fps}:d={rem_intro:.4f},setsar=1,settb=AVTB,format=yuv420p[v_prev_in]"
-            )
-            slate_parts.append("[v_prev_in]")
-        slate_parts.append("[v_prev_main]")
-        if rem_outro >= 0.04:
-            filter_parts.append(
-                f"color=c=black:s={w}x{h}:r={target_fps}:d={rem_outro:.4f},setsar=1,settb=AVTB,format=yuv420p[v_prev_out]"
-            )
-            slate_parts.append("[v_prev_out]")
-        filter_parts.append(f"{''.join(slate_parts)}concat=n={len(slate_parts)}:v=1:a=0[v_prev_slated]")
-        curr_v = "v_prev_slated"
 
     cmd.extend(["-filter_complex", ";".join(filter_parts)])
     cmd.extend(
