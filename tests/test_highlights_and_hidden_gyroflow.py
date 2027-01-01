@@ -299,3 +299,141 @@ def test_main_window_auto_highlights_and_restore(qapp: QApplication) -> None:
     finally:
         win.close()
         qapp.processEvents()
+
+
+def test_highlights_medium_presets_fades_and_start_end_logos(qapp: QApplication, tmp_path: Path) -> None:
+    """Verify Strava/IG/YT Shorts presets, definable 1-3s fade-in/out, start/end logos, and live export."""
+    from PySide6.QtGui import QColor, QImage
+    from app.color_grader import ColorGradeSettings
+    from app.exporter import ExportSettings, VideoExporter, build_ffmpeg_command
+    from app.gauge_layout import GaugeLayout
+    from app.highlights import HIGHLIGHT_MEDIUM_PRESETS
+    from app.overlay_renderer import OverlayRenderer
+    from app.timeline import IntroOutroSettings
+
+    # 1. Verify platform medium presets exist and apply optimal duration/aspect/cut pace
+    for mid in ("strava_30s", "ig_reels_20s", "ig_feed_45s", "yt_shorts_35s", "yt_recap_60s", "tiktok_15s"):
+        assert mid in HIGHLIGHT_MEDIUM_PRESETS
+    cfg = HighlightReelConfig()
+    cfg.apply_medium("ig_reels_20s")
+    assert (cfg.target_duration_s, cfg.aspect_ratio) == (20.0, "9:16")
+    cfg.apply_medium("yt_shorts_35s")
+    assert (cfg.target_duration_s, cfg.aspect_ratio) == (35.0, "9:16")
+    cfg.apply_medium("strava_30s")
+    assert (cfg.target_duration_s, cfg.aspect_ratio) == (30.0, "16:9")
+
+    # 2. Create tiny start & end PNG logos on disk
+    logo_start = tmp_path / "club_start.png"
+    logo_end = tmp_path / "club_end.png"
+    img_s = QImage(120, 60, QImage.Format_RGBA8888)
+    img_s.fill(QColor(255, 80, 30, 255))
+    assert img_s.save(str(logo_start))
+    img_e = QImage(120, 60, QImage.Format_RGBA8888)
+    img_e.fill(QColor(30, 180, 255, 255))
+    assert img_e.save(str(logo_end))
+
+    # 3. Verify IntroOutroSettings alpha curves and OverlayRenderer start/middle/end rendering
+    io = IntroOutroSettings(
+        fade_in_s=2.0,
+        fade_out_s=3.0,
+        intro_logo_path=str(logo_start),
+        outro_logo_path=str(logo_end),
+    )
+    assert io.intro_logo_alpha_at(1.0, 20.0) > 0.9
+    assert io.intro_logo_alpha_at(10.0, 20.0) == 0.0
+    assert io.outro_logo_alpha_at(10.0, 20.0) == 0.0
+    assert io.outro_logo_alpha_at(18.5, 20.0) > 0.9
+    assert io.video_black_opacity_at(0.0, 20.0) == pytest.approx(1.0)
+    assert io.video_black_opacity_at(10.0, 20.0) == pytest.approx(0.0)
+    assert io.video_black_opacity_at(20.0, 20.0) == pytest.approx(1.0)
+
+    layout = GaugeLayout.default_16_9()
+    renderer = OverlayRenderer(layout)
+    # Bounding box expands to full frame when start/end logos are active
+    assert renderer.compute_overlay_bounds(640, 360, intro_outro=io) == (0, 0, 640, 360)
+
+    b_intro = renderer.render_bumper_image(320, 180, io, timeline_time_s=1.0, total_duration_s=20.0)
+    b_mid = renderer.render_bumper_image(320, 180, io, timeline_time_s=10.0, total_duration_s=20.0)
+    b_outro = renderer.render_bumper_image(320, 180, io, timeline_time_s=18.5, total_duration_s=20.0)
+    assert b_intro is not None and b_intro.pixelColor(160, 90).red() > 200
+    assert b_mid is None
+    assert b_outro is not None and b_outro.pixelColor(160, 90).blue() > 200
+
+    # 4. Verify UI medium selector updates length/aspect/button and feeds fades + logos into Timeline
+    win = MainWindow()
+    try:
+        idx_ig = win.inspector._combo_hl_medium.findData("ig_reels_20s")
+        assert idx_ig >= 0
+        win.inspector._combo_hl_medium.setCurrentIndex(idx_ig)
+        assert win.inspector._spin_hl_dur.value() == 20
+        assert win.inspector._combo_hl_aspect.currentData() == "9:16"
+        assert "20s" in win.inspector._btn_hl_build.text()
+
+        win.inspector._spin_hl_fade_in.setValue(2.5)
+        win.inspector._spin_hl_fade_out.setValue(3.0)
+        win.inspector._edit_hl_intro_logo.setText(str(logo_start))
+        win.inspector._chk_hl_same_logo.setChecked(False)
+        win.inspector._edit_hl_outro_logo.setText(str(logo_end))
+        hl_cfg = win.inspector.current_highlights_config()
+        assert hl_cfg.fade_in_s == pytest.approx(2.5)
+        assert hl_cfg.fade_out_s == pytest.approx(3.0)
+        assert hl_cfg.intro_logo_path == str(logo_start)
+        assert hl_cfg.outro_logo_path == str(logo_end)
+    finally:
+        win.close()
+        qapp.processEvents()
+
+    # 5. Verify FFmpeg filtergraph & live export with video+audio fades and start/end logos
+    if has_ffmpeg():
+        src_vid = tmp_path / "ride_src.mp4"
+        subprocess.run(
+            [
+                get_ffmpeg_path(),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=15:duration=6",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=6",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                str(src_vid),
+            ],
+            check=True,
+        )
+        info = probe_video(src_vid)
+        tl = Timeline(intro_outro=io)
+        tl.add_clip(info)
+
+        out_mp4 = tmp_path / "highlights_branded.mp4"
+        exp_cfg = ExportSettings(
+            output_path=str(out_mp4),
+            preset_id="youtube_1080p30",
+            encoder_name="libx264",
+            overlay_fps=5,
+            use_hwaccel=False,
+            custom_width=320,
+            custom_height=180,
+            custom_fps=15,
+        )
+        cmd, _, _, _ = build_ffmpeg_command(tl, ColorGradeSettings(), exp_cfg, layout=layout, has_overlay=True)
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        assert "fade=t=in:st=0:d=" in fc
+        assert "fade=t=out:st=" in fc
+        assert "afade=t=in:st=0:d=" in fc
+        assert "afade=t=out:st=" in fc
+
+        res = VideoExporter(tl, layout, ColorGradeSettings(), exp_cfg).run()
+        assert res.success, f"Branded highlights export failed: {res.error_message}\n{res.stderr_tail}"
+        assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+

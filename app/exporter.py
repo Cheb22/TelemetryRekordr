@@ -496,11 +496,14 @@ def build_ffmpeg_command(
     color_filter = build_video_filter(color_settings)
 
     # Resolve tight overlay bounding box so 4K HUDs don't pipe/blend empty transparent pixels
+    intro_outro = timeline.intro_outro
     if has_overlay:
         if overlay_region is not None:
             ov_x, ov_y, ov_w, ov_h = overlay_region
         elif layout is not None:
-            ov_x, ov_y, ov_w, ov_h = OverlayRenderer(layout).compute_overlay_bounds(width, height)
+            ov_x, ov_y, ov_w, ov_h = OverlayRenderer(layout).compute_overlay_bounds(
+                width, height, intro_outro=intro_outro
+            )
         else:
             ov_x, ov_y, ov_w, ov_h = (0, 0, width, height)
     else:
@@ -724,7 +727,21 @@ def build_ffmpeg_command(
         )
         curr_v = "v_with_pip"
 
-    # 9. Composite tight-bounded RGBA telemetry overlay piped from stdin
+    # 8b. Optional Intro / Outro video fade-in & fade-out (applied before logo overlay so logos shine cleanly)
+    if intro_outro is not None and intro_outro.has_fades() and total_dur > 0.2:
+        v_fades: List[str] = []
+        if intro_outro.fade_in_s >= 0.05:
+            eff_in = min(intro_outro.fade_in_s, total_dur * 0.45)
+            v_fades.append(f"fade=t=in:st=0:d={eff_in:.3f}")
+        if intro_outro.fade_out_s >= 0.05:
+            eff_out = min(intro_outro.fade_out_s, total_dur * 0.45)
+            st_out = max(0.0, total_dur - eff_out)
+            v_fades.append(f"fade=t=out:st={st_out:.3f}:d={eff_out:.3f}")
+        if v_fades:
+            filter_parts.append(f"[{curr_v}]{','.join(v_fades)}[v_faded]")
+            curr_v = "v_faded"
+
+    # 9. Composite tight-bounded RGBA telemetry + intro/outro logo overlay piped from stdin
     if overlay_idx is not None:
         filter_parts.append(
             f"[{curr_v}][{overlay_idx}:v]overlay=x={ov_x}:y={ov_y}:shortest=1:eof_action=repeat:format=auto[v_out]"
@@ -771,6 +788,20 @@ def build_ffmpeg_command(
             curr_a = "a_out"
         else:
             curr_a = "a_music"
+
+    # 10b. Master audio fade-in / fade-out matching intro/outro fades
+    if any_out_audio and curr_a is not None and intro_outro is not None and intro_outro.has_fades() and total_dur > 0.2:
+        a_fades: List[str] = []
+        if intro_outro.fade_in_s >= 0.05:
+            eff_in = min(intro_outro.fade_in_s, total_dur * 0.45)
+            a_fades.append(f"afade=t=in:st=0:d={eff_in:.3f}")
+        if intro_outro.fade_out_s >= 0.05:
+            eff_out = min(intro_outro.fade_out_s, total_dur * 0.45)
+            st_out = max(0.0, total_dur - eff_out)
+            a_fades.append(f"afade=t=out:st={st_out:.3f}:d={eff_out:.3f}")
+        if a_fades:
+            filter_parts.append(f"[{curr_a}]{','.join(a_fades)}[a_faded]")
+            curr_a = "a_faded"
 
     cmd.extend(["-filter_complex", ";".join(filter_parts)])
     cmd.extend(["-map", f"[{curr_v}]"])
@@ -907,7 +938,12 @@ class VideoExporter:
         progress_cb: Optional[Callable[[ExportProgress], None]] = None,
     ) -> ExportResult:
         preset = settings.resolved_preset()
-        has_overlay = preset.mode == "overlay_only" or bool(self.layout.visible_gauges())
+        intro_outro = self.timeline.intro_outro
+        has_overlay = (
+            preset.mode == "overlay_only"
+            or bool(self.layout.visible_gauges())
+            or bool(intro_outro is not None and intro_outro.has_logos())
+        )
         renderer = OverlayRenderer(layout=self.layout, series=self.series) if has_overlay else None
         est_w, est_h = settings.resolved_dimensions(self.layout, self.timeline)
         overlay_region: Optional[Tuple[int, int, int, int]] = None
@@ -915,7 +951,9 @@ class VideoExporter:
             if preset.mode == "overlay_only":
                 overlay_region = (0, 0, est_w, est_h)
             else:
-                overlay_region = renderer.compute_overlay_bounds(est_w, est_h)
+                overlay_region = renderer.compute_overlay_bounds(
+                    est_w, est_h, intro_outro=intro_outro
+                )
 
         cmd, width, height, total_dur = build_ffmpeg_command(
             timeline=self.timeline,
@@ -1045,7 +1083,13 @@ class VideoExporter:
                         t_sec = frame_idx / float(overlay_fps)
                         sample = self._sample_at_timeline(t_sec)
                         raw_bytes = renderer.render_region_bytes(
-                            sample, width, height, region=overlay_region
+                            sample,
+                            width,
+                            height,
+                            region=overlay_region,
+                            intro_outro=intro_outro,
+                            timeline_time_s=t_sec,
+                            total_duration_s=total_dur,
                         )
                         while not self._cancel_event.is_set() and proc.poll() is None:
                             try:

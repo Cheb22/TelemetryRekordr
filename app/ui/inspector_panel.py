@@ -31,10 +31,10 @@ from app.color_grader import COLOR_PRESETS, ColorGradeSettings
 from app.exporter import EXPORT_PRESETS, QUALITY_MODES, ExportProgress, ExportSettings
 from app.fit_parser import TelemetrySample, TelemetrySeries
 from app.gauge_layout import GAUGE_DISPLAY_NAMES, GAUGE_KINDS, OVERLAY_THEMES, GaugeLayout
-from app.highlights import HighlightReelConfig
+from app.highlights import HIGHLIGHT_MEDIUM_PRESETS, HighlightReelConfig
 from app.paths import get_gyroflow_path, get_luts_dir, get_user_presets_dir, has_gyroflow
 from app.stabilizer import STABILIZATION_PRESETS, StabilizationSettings
-from app.timeline import AudioTrack
+from app.timeline import AudioTrack, IntroOutroSettings
 from app.ui.sync_map_widget import SyncMapWidget
 from app.video_probe import EncoderProfile, preferred_hevc_encoder
 
@@ -51,6 +51,7 @@ class InspectorPanel(QTabWidget):
     stabilize_cancel_requested = Signal()
     highlights_requested = Signal(object)  # HighlightReelConfig
     restore_full_timeline_requested = Signal()
+    intro_outro_changed = Signal(object)  # IntroOutroSettings
 
     # Telemetry & Sync signals
     fit_import_requested = Signal()
@@ -170,14 +171,14 @@ class InspectorPanel(QTabWidget):
 
         vbox.addWidget(grp_steps)
 
-        # Auto 30s Action Highlights Reel (Quick Cuts)
-        grp_hl = QGroupBox("Auto 30s Highlights Reel (Quick Cuts)")
+        # Auto Action Highlights Reel (Strava / Instagram / YouTube Shorts + Logos & Fades)
+        grp_hl = QGroupBox("Auto Highlights Reel (Strava / Social / Logos)")
         hl_v = QVBoxLayout(grp_hl)
         hl_v.setSpacing(8)
 
         hl_hint = QLabel(
-            "Automatically finds peak cycling action (sprints, descents, steep climbs, fast corners — "
-            "or high visual motion if no .fit is loaded) and cuts a punchy 16:9 highlight reel."
+            "Pick a platform preset (Strava 30s, Instagram Reels, YouTube Shorts, etc.), add optional "
+            "Start/End brand logos and 1–3s fade-in/out, and auto-cut peak cycling action."
         )
         hl_hint.setWordWrap(True)
         hl_hint.setStyleSheet("color: #94a3b8; font-size: 11px;")
@@ -186,30 +187,105 @@ class InspectorPanel(QTabWidget):
         hl_form = QFormLayout()
         hl_form.setSpacing(6)
 
-        self._combo_hl_dur = QComboBox()
-        self._combo_hl_dur.addItem("30s (Shorts / Highlight)", 30.0)
-        self._combo_hl_dur.addItem("15s (Teaser)", 15.0)
-        self._combo_hl_dur.addItem("45s (Extended)", 45.0)
-        self._combo_hl_dur.addItem("60s (Full Reel)", 60.0)
-        hl_form.addRow("Target Length:", self._combo_hl_dur)
+        self._combo_hl_medium = QComboBox()
+        for mid, mpreset in HIGHLIGHT_MEDIUM_PRESETS.items():
+            self._combo_hl_medium.addItem(mpreset.name, mid)
+        self._combo_hl_medium.addItem("Custom Length / Aspect…", "custom")
+        self._combo_hl_medium.currentIndexChanged.connect(self._on_hl_medium_changed)
+        hl_form.addRow("Platform:", self._combo_hl_medium)
 
-        self._combo_hl_cut = QComboBox()
-        self._combo_hl_cut.addItem("3.0s — Dynamic Quick Cuts", 3.0)
-        self._combo_hl_cut.addItem("2.0s — Rapid Fire", 2.0)
-        self._combo_hl_cut.addItem("2.5s — Fast Action", 2.5)
-        self._combo_hl_cut.addItem("4.0s — Smooth Cuts", 4.0)
-        hl_form.addRow("Cut Pace:", self._combo_hl_cut)
+        dur_row = QHBoxLayout()
+        self._spin_hl_dur = QSpinBox()
+        self._spin_hl_dur.setRange(10, 120)
+        self._spin_hl_dur.setSingleStep(5)
+        self._spin_hl_dur.setValue(30)
+        self._spin_hl_dur.setSuffix(" s")
+        self._spin_hl_dur.valueChanged.connect(self._on_hl_dur_changed)
+        dur_row.addWidget(self._spin_hl_dur, 1)
 
         self._combo_hl_aspect = QComboBox()
-        self._combo_hl_aspect.addItem("16:9 Widescreen Shorts (Default)", "16:9")
-        self._combo_hl_aspect.addItem("9:16 Vertical Shorts / Reels", "9:16")
-        hl_form.addRow("Aspect Format:", self._combo_hl_aspect)
+        self._combo_hl_aspect.addItem("16:9 Widescreen", "16:9")
+        self._combo_hl_aspect.addItem("9:16 Vertical", "9:16")
+        dur_row.addWidget(self._combo_hl_aspect, 1)
+        hl_form.addRow("Length / Aspect:", dur_row)
+
+        self._combo_hl_cut = QComboBox()
+        self._combo_hl_cut.addItem("2.0s — Rapid Fire", 2.0)
+        self._combo_hl_cut.addItem("2.2s — Reels Snappy", 2.2)
+        self._combo_hl_cut.addItem("2.5s — Fast Action", 2.5)
+        self._combo_hl_cut.addItem("3.0s — Dynamic Quick Cuts", 3.0)
+        self._combo_hl_cut.addItem("3.5s — Balanced Recap", 3.5)
+        self._combo_hl_cut.addItem("4.0s — Smooth Cuts", 4.0)
+        self._combo_hl_cut.setCurrentIndex(3)  # 3.0s default
+        hl_form.addRow("Cut Pace:", self._combo_hl_cut)
 
         self._combo_hl_trans = QComboBox()
         self._combo_hl_trans.addItem("Hard Cuts (Snappy)", "none")
         self._combo_hl_trans.addItem("Quick Dissolve (0.25s)", "dissolve")
         self._combo_hl_trans.addItem("Quick Fade (0.25s)", "fade")
-        hl_form.addRow("Transitions:", self._combo_hl_trans)
+        hl_form.addRow("Cut Transitions:", self._combo_hl_trans)
+
+        fade_row = QHBoxLayout()
+        fade_row.setSpacing(6)
+        self._spin_hl_fade_in = QDoubleSpinBox()
+        self._spin_hl_fade_in.setRange(0.0, 3.0)
+        self._spin_hl_fade_in.setSingleStep(0.5)
+        self._spin_hl_fade_in.setDecimals(1)
+        self._spin_hl_fade_in.setValue(1.5)
+        self._spin_hl_fade_in.setSuffix(" s")
+        self._spin_hl_fade_in.setToolTip("Intro fade-in from black (0.0s = Off, 1.0–3.0s recommended)")
+        self._spin_hl_fade_in.valueChanged.connect(self._on_intro_outro_ui_changed)
+        fade_row.addWidget(QLabel("In:"))
+        fade_row.addWidget(self._spin_hl_fade_in, 1)
+
+        self._spin_hl_fade_out = QDoubleSpinBox()
+        self._spin_hl_fade_out.setRange(0.0, 3.0)
+        self._spin_hl_fade_out.setSingleStep(0.5)
+        self._spin_hl_fade_out.setDecimals(1)
+        self._spin_hl_fade_out.setValue(1.5)
+        self._spin_hl_fade_out.setSuffix(" s")
+        self._spin_hl_fade_out.setToolTip("Outro fade-out to black (0.0s = Off, 1.0–3.0s recommended)")
+        self._spin_hl_fade_out.valueChanged.connect(self._on_intro_outro_ui_changed)
+        fade_row.addWidget(QLabel("Out:"))
+        fade_row.addWidget(self._spin_hl_fade_out, 1)
+        hl_form.addRow("Fade In / Out:", fade_row)
+
+        # Start Logo Picker
+        intro_logo_row = QHBoxLayout()
+        self._edit_hl_intro_logo = QLineEdit()
+        self._edit_hl_intro_logo.setPlaceholderText("Optional start logo (PNG/JPG)…")
+        self._edit_hl_intro_logo.setReadOnly(True)
+        intro_logo_row.addWidget(self._edit_hl_intro_logo, 1)
+        btn_intro_logo = QPushButton("Pick…")
+        btn_intro_logo.setFixedHeight(24)
+        btn_intro_logo.clicked.connect(self._on_pick_hl_intro_logo)
+        intro_logo_row.addWidget(btn_intro_logo)
+        btn_intro_clr = QPushButton("×")
+        btn_intro_clr.setFixedWidth(24)
+        btn_intro_clr.clicked.connect(self._on_clear_hl_intro_logo)
+        intro_logo_row.addWidget(btn_intro_clr)
+        hl_form.addRow("Start Logo:", intro_logo_row)
+
+        # End Logo Picker + Same-as-Start checkbox
+        outro_logo_row = QHBoxLayout()
+        self._edit_hl_outro_logo = QLineEdit()
+        self._edit_hl_outro_logo.setPlaceholderText("Optional end logo (PNG/JPG)…")
+        self._edit_hl_outro_logo.setReadOnly(True)
+        outro_logo_row.addWidget(self._edit_hl_outro_logo, 1)
+        btn_outro_logo = QPushButton("Pick…")
+        btn_outro_logo.setFixedHeight(24)
+        btn_outro_logo.clicked.connect(self._on_pick_hl_outro_logo)
+        outro_logo_row.addWidget(btn_outro_logo)
+        btn_outro_clr = QPushButton("×")
+        btn_outro_clr.setFixedWidth(24)
+        btn_outro_clr.clicked.connect(self._on_clear_hl_outro_logo)
+        outro_logo_row.addWidget(btn_outro_clr)
+        hl_form.addRow("End Logo:", outro_logo_row)
+
+        self._chk_hl_same_logo = QCheckBox("Use same logo for Start & End")
+        self._chk_hl_same_logo.setChecked(True)
+        self._chk_hl_same_logo.toggled.connect(self._on_hl_same_logo_toggled)
+        hl_form.addRow("", self._chk_hl_same_logo)
 
         self._chk_hl_chrono = QCheckBox("Keep ride order (uncheck for peak-action-first)")
         self._chk_hl_chrono.setChecked(True)
@@ -1150,19 +1226,128 @@ class InspectorPanel(QTabWidget):
         elif not running:
             self._stab_progress.setVisible(False)
 
+    def current_intro_outro_settings(self) -> IntroOutroSettings:
+        fade_in = float(self._spin_hl_fade_in.value())
+        fade_out = float(self._spin_hl_fade_out.value())
+        intro_logo = self._edit_hl_intro_logo.text().strip() or None
+        outro_logo = (
+            intro_logo
+            if self._chk_hl_same_logo.isChecked()
+            else (self._edit_hl_outro_logo.text().strip() or None)
+        )
+        return IntroOutroSettings(
+            fade_in_s=fade_in,
+            fade_out_s=fade_out,
+            intro_logo_path=intro_logo,
+            outro_logo_path=outro_logo,
+            logo_duration_s=max(2.0, fade_in, fade_out),
+        )
+
+    def sync_intro_outro_controls(self, io: Optional[IntroOutroSettings]) -> None:
+        if io is None:
+            return
+        self._syncing = True
+        try:
+            self._spin_hl_fade_in.setValue(io.fade_in_s)
+            self._spin_hl_fade_out.setValue(io.fade_out_s)
+            self._edit_hl_intro_logo.setText(io.intro_logo_path or "")
+            self._edit_hl_outro_logo.setText(io.outro_logo_path or "")
+            if io.intro_logo_path and io.outro_logo_path and io.intro_logo_path != io.outro_logo_path:
+                self._chk_hl_same_logo.setChecked(False)
+        finally:
+            self._syncing = False
+
     def current_highlights_config(self) -> HighlightReelConfig:
         tr = str(self._combo_hl_trans.currentData() or "none")
+        io = self.current_intro_outro_settings()
         return HighlightReelConfig(
-            target_duration_s=float(self._combo_hl_dur.currentData() or 30.0),
+            medium=str(self._combo_hl_medium.currentData() or "strava_30s"),
+            target_duration_s=float(self._spin_hl_dur.value()),
             cut_duration_s=float(self._combo_hl_cut.currentData() or 3.0),
             aspect_ratio=str(self._combo_hl_aspect.currentData() or "16:9"),
             transition=tr,
             transition_duration=0.25 if tr != "none" else 0.0,
             chronological=self._chk_hl_chrono.isChecked(),
+            fade_in_s=io.fade_in_s,
+            fade_out_s=io.fade_out_s,
+            intro_logo_path=io.intro_logo_path,
+            outro_logo_path=io.outro_logo_path,
+            logo_scale=io.logo_scale,
             ftp_watts=self._layout.ftp_watts,
             max_hr=self._layout.max_hr,
             units=self._layout.units,
         )
+
+    def _on_hl_medium_changed(self) -> None:
+        mid = str(self._combo_hl_medium.currentData() or "custom")
+        preset = HIGHLIGHT_MEDIUM_PRESETS.get(mid)
+        if preset is None:
+            return
+        self._spin_hl_dur.blockSignals(True)
+        self._spin_hl_dur.setValue(int(round(preset.target_duration_s)))
+        self._spin_hl_dur.blockSignals(False)
+
+        a_idx = self._combo_hl_aspect.findData(preset.aspect_ratio)
+        if a_idx >= 0:
+            self._combo_hl_aspect.setCurrentIndex(a_idx)
+
+        c_idx = self._combo_hl_cut.findData(preset.cut_duration_s)
+        if c_idx >= 0:
+            self._combo_hl_cut.setCurrentIndex(c_idx)
+        self._update_hl_button_label()
+
+    def _on_hl_dur_changed(self, _val: int) -> None:
+        self._update_hl_button_label()
+
+    def _update_hl_button_label(self) -> None:
+        dur = int(self._spin_hl_dur.value())
+        self._btn_hl_build.setText(f"⚡ Auto-Create {dur}s Highlights")
+
+    def _on_intro_outro_ui_changed(self) -> None:
+        if self._syncing:
+            return
+        self.intro_outro_changed.emit(self.current_intro_outro_settings())
+
+    def _on_hl_same_logo_toggled(self, checked: bool) -> None:
+        if checked:
+            self._edit_hl_outro_logo.setText(self._edit_hl_intro_logo.text())
+        self._on_intro_outro_ui_changed()
+
+    def _on_pick_hl_intro_logo(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select Start Logo (PNG / WebP / JPG)", "", "Images (*.png *.PNG *.webp *.jpg *.jpeg)"
+        )
+        if not path:
+            return
+        self._edit_hl_intro_logo.setText(path)
+        if self._chk_hl_same_logo.isChecked():
+            self._edit_hl_outro_logo.setText(path)
+        self._on_intro_outro_ui_changed()
+
+    def _on_clear_hl_intro_logo(self) -> None:
+        self._edit_hl_intro_logo.setText("")
+        if self._chk_hl_same_logo.isChecked():
+            self._edit_hl_outro_logo.setText("")
+        self._on_intro_outro_ui_changed()
+
+    def _on_pick_hl_outro_logo(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Select End Logo (PNG / WebP / JPG)", "", "Images (*.png *.PNG *.webp *.jpg *.jpeg)"
+        )
+        if not path:
+            return
+        self._chk_hl_same_logo.blockSignals(True)
+        self._chk_hl_same_logo.setChecked(path == self._edit_hl_intro_logo.text())
+        self._chk_hl_same_logo.blockSignals(False)
+        self._edit_hl_outro_logo.setText(path)
+        self._on_intro_outro_ui_changed()
+
+    def _on_clear_hl_outro_logo(self) -> None:
+        self._chk_hl_same_logo.blockSignals(True)
+        self._chk_hl_same_logo.setChecked(False)
+        self._chk_hl_same_logo.blockSignals(False)
+        self._edit_hl_outro_logo.setText("")
+        self._on_intro_outro_ui_changed()
 
     def set_highlights_state(
         self,

@@ -14,24 +14,103 @@ import numpy as np
 from app.fit_parser import TelemetrySample, TelemetrySeries
 from app.paths import get_ffmpeg_path
 from app.stabilizer import _no_window_kwargs
-from app.timeline import Timeline, TimelineClip
+from app.timeline import IntroOutroSettings, Timeline, TimelineClip
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HighlightMediumPreset:
+    """Optimal duration, aspect ratio, and cut pace for a social / cycling platform."""
+
+    id: str
+    name: str
+    target_duration_s: float
+    cut_duration_s: float
+    aspect_ratio: str  # "16:9" or "9:16"
+    description: str
+
+
+HIGHLIGHT_MEDIUM_PRESETS: Dict[str, HighlightMediumPreset] = {
+    "strava_30s": HighlightMediumPreset(
+        id="strava_30s",
+        name="Strava Highlight — 30s (16:9)",
+        target_duration_s=30.0,
+        cut_duration_s=3.0,
+        aspect_ratio="16:9",
+        description="Matches Strava's 30-second ride video limit with dynamic 3s action cuts",
+    ),
+    "ig_reels_20s": HighlightMediumPreset(
+        id="ig_reels_20s",
+        name="Instagram Reels — 20s (9:16)",
+        target_duration_s=20.0,
+        cut_duration_s=2.2,
+        aspect_ratio="9:16",
+        description="High-retention vertical Reels sweet spot with punchy 2.2s quick cuts",
+    ),
+    "ig_feed_45s": HighlightMediumPreset(
+        id="ig_feed_45s",
+        name="Instagram Feed — 45s (16:9)",
+        target_duration_s=45.0,
+        cut_duration_s=3.0,
+        aspect_ratio="16:9",
+        description="Widescreen Instagram feed / carousel cycling edit",
+    ),
+    "yt_shorts_35s": HighlightMediumPreset(
+        id="yt_shorts_35s",
+        name="YouTube Shorts — 35s (9:16)",
+        target_duration_s=35.0,
+        cut_duration_s=2.5,
+        aspect_ratio="9:16",
+        description="Optimal YouTube Shorts retention length in vertical 9:16",
+    ),
+    "yt_recap_60s": HighlightMediumPreset(
+        id="yt_recap_60s",
+        name="YouTube Highlight — 60s (16:9)",
+        target_duration_s=60.0,
+        cut_duration_s=3.5,
+        aspect_ratio="16:9",
+        description="Full 1-minute widescreen cycling recap",
+    ),
+    "tiktok_15s": HighlightMediumPreset(
+        id="tiktok_15s",
+        name="TikTok / X Teaser — 15s (9:16)",
+        target_duration_s=15.0,
+        cut_duration_s=2.0,
+        aspect_ratio="9:16",
+        description="Rapid-fire 15s vertical action teaser",
+    ),
+}
 
 
 @dataclass
 class HighlightReelConfig:
     """User-configurable settings for generating a quick-cut action highlights reel."""
 
-    target_duration_s: float = 30.0  # 15..90s (default 30s)
-    cut_duration_s: float = 3.0  # 2.0..6.0s per quick cut (default 3.0s)
-    aspect_ratio: str = "16:9"  # "16:9" (default 16:9 Shorts/YouTube) or "9:16"
+    medium: str = "strava_30s"
+    target_duration_s: float = 30.0  # 10..120s (default 30s Strava)
+    cut_duration_s: float = 3.0  # 1.5..6.0s per quick cut (default 3.0s)
+    aspect_ratio: str = "16:9"  # "16:9" or "9:16"
     transition: str = "none"  # "none" (snappy hard cuts), "dissolve", "fade"
     transition_duration: float = 0.25  # seconds when transition != "none"
     chronological: bool = True  # Keep ride story order vs peak-energy-first
+    fade_in_s: float = 1.5  # 0.0..3.0s definable intro fade-in (and start logo window)
+    fade_out_s: float = 1.5  # 0.0..3.0s definable outro fade-out (and end logo window)
+    intro_logo_path: Optional[str] = None
+    outro_logo_path: Optional[str] = None
+    logo_scale: float = 0.30
     ftp_watts: int = 250
     max_hr: int = 190
     units: str = "metric"
+
+    def apply_medium(self, medium_id: str) -> None:
+        preset = HIGHLIGHT_MEDIUM_PRESETS.get(medium_id)
+        if preset is None:
+            raise ValueError(f"Unknown highlight medium preset: {medium_id}")
+        self.medium = preset.id
+        self.target_duration_s = preset.target_duration_s
+        self.cut_duration_s = preset.cut_duration_s
+        self.aspect_ratio = preset.aspect_ratio
 
 
 @dataclass(frozen=True)
@@ -543,12 +622,21 @@ def generate_highlights_reel(
     else:
         selected_moments.sort(key=lambda m: m.score, reverse=True)
 
-    # 3. Assemble the quick-cut highlights Timeline
+    # 3. Assemble the quick-cut highlights Timeline with intro/outro fades & logos
+    intro_outro = IntroOutroSettings(
+        fade_in_s=cfg.fade_in_s,
+        fade_out_s=cfg.fade_out_s,
+        intro_logo_path=cfg.intro_logo_path,
+        outro_logo_path=cfg.outro_logo_path,
+        logo_duration_s=max(2.0, cfg.fade_in_s, cfg.fade_out_s),
+        logo_scale=cfg.logo_scale,
+    )
     reel = Timeline(
         telemetry_offset_s=timeline.telemetry_offset_s,
         gopro_audio_volume=timeline.gopro_audio_volume,
         audio_track=copy.deepcopy(timeline.audio_track) if timeline.audio_track is not None else None,
         pip_clip=copy.deepcopy(timeline.pip_clip) if timeline.pip_clip is not None else None,
+        intro_outro=intro_outro,
     )
 
     for idx, moment in enumerate(selected_moments):
@@ -589,9 +677,19 @@ def generate_highlights_reel(
             break
 
     mode_src = "telemetry" if used_telemetry else "motion"
+    extras: List[str] = []
+    if intro_outro.has_fades():
+        extras.append(f"fade {intro_outro.fade_in_s:.1f}s/{intro_outro.fade_out_s:.1f}s")
+    if intro_outro.intro_logo_path and intro_outro.outro_logo_path:
+        extras.append("start+end logo")
+    elif intro_outro.intro_logo_path:
+        extras.append("start logo")
+    elif intro_outro.outro_logo_path:
+        extras.append("end logo")
+    extras_str = (", " + ", ".join(extras)) if extras else ""
     tags_str = " · ".join(top_labels)
     summary = (
-        f"Built {final_dur:.1f}s Highlights ({len(reel.clips)} cuts, {cfg.aspect_ratio}, {mode_src})"
+        f"Built {final_dur:.1f}s Highlights ({len(reel.clips)} cuts, {cfg.aspect_ratio}, {mode_src}{extras_str})"
         + (f": {tags_str}" if tags_str else "")
     )
     if progress_cb:

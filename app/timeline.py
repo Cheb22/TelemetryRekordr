@@ -258,8 +258,133 @@ class AudioTrack:
         )
 
 
+def _smoothstep(x: float) -> float:
+    t = max(0.0, min(1.0, x))
+    return t * t * (3.0 - 2.0 * t)
+
+
+@dataclass
+class IntroOutroSettings:
+    """Intro/outro black fade-in/out (0..3s) and optional start/end brand/club logo overlay."""
+
+    fade_in_s: float = 0.0  # 0.0 .. 3.0s video + audio fade-in from black
+    fade_out_s: float = 0.0  # 0.0 .. 3.0s video + audio fade-out to black
+    intro_logo_path: Optional[str] = None
+    outro_logo_path: Optional[str] = None
+    logo_duration_s: float = 2.0  # Fallback duration when fade_in/out < 1.0s
+    logo_scale: float = 0.30  # 0.12 .. 0.65 fraction of frame height
+    logo_dim_bg: float = 0.45  # 0.0 .. 0.85 subtle dark scrim behind centered logo
+
+    def __post_init__(self) -> None:
+        self.fade_in_s = max(0.0, min(5.0, float(self.fade_in_s)))
+        self.fade_out_s = max(0.0, min(5.0, float(self.fade_out_s)))
+        self.logo_duration_s = max(0.5, min(6.0, float(self.logo_duration_s)))
+        self.logo_scale = max(0.12, min(0.65, float(self.logo_scale)))
+        self.logo_dim_bg = max(0.0, min(0.85, float(self.logo_dim_bg)))
+        self.intro_logo_path = str(self.intro_logo_path).strip() or None if self.intro_logo_path else None
+        self.outro_logo_path = str(self.outro_logo_path).strip() or None if self.outro_logo_path else None
+
+    def has_fades(self) -> bool:
+        return self.fade_in_s >= 0.05 or self.fade_out_s >= 0.05
+
+    def has_logos(self) -> bool:
+        return bool(self.intro_logo_path or self.outro_logo_path)
+
+    def is_active(self) -> bool:
+        return self.has_fades() or self.has_logos()
+
+    def intro_window_s(self, total_dur: float) -> float:
+        base = self.fade_in_s if self.fade_in_s >= 1.0 else self.logo_duration_s
+        return min(base, max(0.2, total_dur * 0.45))
+
+    def outro_window_s(self, total_dur: float) -> float:
+        base = self.fade_out_s if self.fade_out_s >= 1.0 else self.logo_duration_s
+        return min(base, max(0.2, total_dur * 0.45))
+
+    def intro_logo_alpha_at(self, t: float, total_dur: float) -> float:
+        if not self.intro_logo_path or total_dur <= 0.2:
+            return 0.0
+        win = self.intro_window_s(total_dur)
+        if t < 0.0 or t >= win:
+            return 0.0
+        ramp_in = min(0.45, win * 0.25)
+        ramp_out = min(0.55, win * 0.30)
+        if t < ramp_in and ramp_in > 1e-4:
+            return _smoothstep(t / ramp_in)
+        if t > win - ramp_out and ramp_out > 1e-4:
+            return _smoothstep((win - t) / ramp_out)
+        return 1.0
+
+    def outro_logo_alpha_at(self, t: float, total_dur: float) -> float:
+        if not self.outro_logo_path or total_dur <= 0.2:
+            return 0.0
+        win = self.outro_window_s(total_dur)
+        start = total_dur - win
+        if t <= start or t > total_dur:
+            return 0.0
+        local_t = t - start
+        ramp_in = min(0.50, win * 0.28)
+        ramp_out = min(0.40, win * 0.22)
+        if local_t < ramp_in and ramp_in > 1e-4:
+            return _smoothstep(local_t / ramp_in)
+        if local_t > win - ramp_out and ramp_out > 1e-4:
+            return _smoothstep((win - local_t) / ramp_out)
+        return 1.0
+
+    def hud_alpha_at(self, t: float, total_dur: float) -> float:
+        """Opacity multiplier for telemetry HUD gauges during intro/outro fades."""
+        alpha = 1.0
+        if self.fade_in_s >= 0.05 and total_dur > 0.2:
+            eff_in = min(self.fade_in_s, total_dur * 0.45)
+            if t < eff_in:
+                alpha = min(alpha, _smoothstep(t / max(0.05, eff_in)))
+        if self.fade_out_s >= 0.05 and total_dur > 0.2:
+            eff_out = min(self.fade_out_s, total_dur * 0.45)
+            rem = total_dur - t
+            if rem < eff_out:
+                alpha = min(alpha, _smoothstep(rem / max(0.05, eff_out)))
+        return max(0.0, min(1.0, alpha))
+
+    def video_black_opacity_at(self, t: float, total_dur: float) -> float:
+        """Black fade opacity for live preview matching FFmpeg fade=t=in / fade=t=out."""
+        dark = 0.0
+        if self.fade_in_s >= 0.05 and total_dur > 0.2:
+            eff_in = min(self.fade_in_s, total_dur * 0.45)
+            if t < eff_in:
+                dark = max(dark, 1.0 - max(0.0, t / max(0.05, eff_in)))
+        if self.fade_out_s >= 0.05 and total_dur > 0.2:
+            eff_out = min(self.fade_out_s, total_dur * 0.45)
+            rem = total_dur - t
+            if rem < eff_out:
+                dark = max(dark, 1.0 - max(0.0, rem / max(0.05, eff_out)))
+        return max(0.0, min(1.0, dark))
+
+    def to_dict(self) -> dict:
+        return {
+            "fade_in_s": self.fade_in_s,
+            "fade_out_s": self.fade_out_s,
+            "intro_logo_path": self.intro_logo_path,
+            "outro_logo_path": self.outro_logo_path,
+            "logo_duration_s": self.logo_duration_s,
+            "logo_scale": self.logo_scale,
+            "logo_dim_bg": self.logo_dim_bg,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "IntroOutroSettings":
+        return cls(
+            fade_in_s=float(data.get("fade_in_s", 0.0)),
+            fade_out_s=float(data.get("fade_out_s", 0.0)),
+            intro_logo_path=data.get("intro_logo_path") or None,
+            outro_logo_path=data.get("outro_logo_path") or None,
+            logo_duration_s=float(data.get("logo_duration_s", 2.0)),
+            logo_scale=float(data.get("logo_scale", 0.30)),
+            logo_dim_bg=float(data.get("logo_dim_bg", 0.45)),
+        )
+
+
 class Timeline:
-    """Multi-clip timeline supporting trims, splits, transitions, speed changes, PiP, and music mix."""
+    """Multi-clip timeline supporting trims, splits, transitions, speed changes, PiP, music mix, and intro/outro."""
 
     def __init__(
         self,
@@ -268,12 +393,14 @@ class Timeline:
         audio_track: Optional[AudioTrack] = None,
         gopro_audio_volume: float = 1.0,
         telemetry_offset_s: float = 0.0,
+        intro_outro: Optional[IntroOutroSettings] = None,
     ) -> None:
         self.clips: List[TimelineClip] = list(clips or [])
         self.pip_clip: Optional[PipClip] = pip_clip
         self.audio_track: Optional[AudioTrack] = audio_track
         self.gopro_audio_volume: float = max(0.0, min(1.5, float(gopro_audio_volume)))
         self.telemetry_offset_s: float = float(telemetry_offset_s)
+        self.intro_outro: IntroOutroSettings = intro_outro or IntroOutroSettings()
 
     def add_clip(
         self,
@@ -563,6 +690,7 @@ class Timeline:
             "audio_track": self.audio_track.to_dict() if self.audio_track else None,
             "gopro_audio_volume": self.gopro_audio_volume,
             "telemetry_offset_s": self.telemetry_offset_s,
+            "intro_outro": self.intro_outro.to_dict() if self.intro_outro else None,
         }
 
     @classmethod
@@ -572,10 +700,13 @@ class Timeline:
         pip = PipClip.from_dict(pip_raw) if pip_raw else None
         aud_raw = data.get("audio_track")
         audio = AudioTrack.from_dict(aud_raw) if aud_raw else None
+        io_raw = data.get("intro_outro")
+        intro_outro = IntroOutroSettings.from_dict(io_raw) if io_raw else IntroOutroSettings()
         return cls(
             clips=clips,
             pip_clip=pip,
             audio_track=audio,
             gopro_audio_volume=float(data.get("gopro_audio_volume", 1.0)),
             telemetry_offset_s=float(data.get("telemetry_offset_s", 0.0)),
+            intro_outro=intro_outro,
         )

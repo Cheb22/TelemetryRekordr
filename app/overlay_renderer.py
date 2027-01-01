@@ -162,6 +162,7 @@ class OverlayRenderer:
         self.layout = layout
         self.series = series
         self._logo_cache: Dict[str, QImage] = {}
+        self._scaled_logo_cache: Dict[Tuple[str, int, int], QImage] = {}
 
         # Precomputed route & elevation caches (invalidated when series or privacy changes)
         self._cached_privacy: float = -1.0
@@ -337,12 +338,19 @@ class OverlayRenderer:
         painter.drawLine(QPointF(width - margin, height - margin), QPointF(width - margin, height - margin - arm))
         painter.restore()
 
-    def compute_overlay_bounds(self, width: int, height: int) -> Tuple[int, int, int, int]:
+    def compute_overlay_bounds(
+        self,
+        width: int,
+        height: int,
+        intro_outro=None,
+    ) -> Tuple[int, int, int, int]:
         """Return tight even-aligned (x, y, w, h) bounding box covering all visible gauges.
 
-        Dramatically reduces RGBA pipe bandwidth and CPU overlay blending on 4K exports
-        (e.g. Alpine Descent left-rail HUD shrinks from 33 MB to ~7.5 MB per frame).
+        Returns full frame when intro/outro logos are active so centered logos & scrims never clip.
         """
+        if intro_outro is not None and intro_outro.has_logos():
+            return (0, 0, width, height)
+
         visible = self.layout.visible_gauges()
         if not visible or self.layout.theme == "enduro_hud":
             return (0, 0, width, height)
@@ -374,6 +382,81 @@ class OverlayRenderer:
             return (0, 0, width, height)
         return (x0, y0, bw, bh)
 
+    def _get_scaled_logo(self, path: Optional[str], max_w: int, max_h: int) -> Optional[QImage]:
+        if not path or max_w < 2 or max_h < 2:
+            return None
+        key = (path, max_w, max_h)
+        cached = self._scaled_logo_cache.get(key)
+        if cached is not None:
+            return cached if not cached.isNull() else None
+        raw = self._load_logo(path)
+        if raw is None or raw.isNull():
+            return None
+        scaled = raw.scaled(max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self._scaled_logo_cache[key] = scaled
+        return scaled
+
+    def _draw_intro_outro_layer(
+        self,
+        painter: QPainter,
+        full_width: int,
+        full_height: int,
+        intro_outro,
+        in_alpha: float,
+        out_alpha: float,
+    ) -> None:
+        """Render centered start or end brand/club logo with smooth alpha fade and dark scrim."""
+        if in_alpha >= out_alpha and in_alpha > 0.005 and intro_outro.intro_logo_path:
+            logo_path = intro_outro.intro_logo_path
+            alpha = in_alpha
+        elif out_alpha > 0.005 and intro_outro.outro_logo_path:
+            logo_path = intro_outro.outro_logo_path
+            alpha = out_alpha
+        else:
+            return
+
+        max_h = max(24, int(round(full_height * intro_outro.logo_scale)))
+        max_w = max(24, int(round(full_width * 0.65)))
+        logo = self._get_scaled_logo(logo_path, max_w, max_h)
+        if logo is None or logo.isNull():
+            return
+
+        painter.save()
+        if intro_outro.logo_dim_bg > 0.01:
+            scrim_a = int(round(255 * intro_outro.logo_dim_bg * alpha))
+            painter.fillRect(0, 0, full_width, full_height, QColor(8, 12, 20, scrim_a))
+        painter.setOpacity(alpha)
+        dx = (full_width - logo.width()) * 0.5
+        dy = (full_height - logo.height()) * 0.5
+        painter.drawImage(QPointF(dx, dy), logo)
+        painter.restore()
+
+    def render_bumper_image(
+        self,
+        width: int,
+        height: int,
+        intro_outro,
+        timeline_time_s: float,
+        total_duration_s: float,
+    ) -> Optional[QImage]:
+        """Render standalone intro/outro logo bumper QImage for live PreviewCanvas display."""
+        if intro_outro is None or not intro_outro.has_logos() or total_duration_s <= 0.2:
+            return None
+        in_a = intro_outro.intro_logo_alpha_at(timeline_time_s, total_duration_s)
+        out_a = intro_outro.outro_logo_alpha_at(timeline_time_s, total_duration_s)
+        if in_a <= 0.005 and out_a <= 0.005:
+            return None
+        img = QImage(width, height, QImage.Format_RGBA8888)
+        img.fill(Qt.transparent)
+        painter = QPainter(img)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            self._draw_intro_outro_layer(painter, width, height, intro_outro, in_a, out_a)
+        finally:
+            painter.end()
+        return img
+
     @staticmethod
     def _sample_cache_key(sample: Optional[TelemetrySample]) -> tuple:
         """Quantize telemetry fields to rendered visual precision for duplicate-frame skipping."""
@@ -398,18 +481,40 @@ class OverlayRenderer:
         full_width: int,
         full_height: int,
         region: Optional[Tuple[int, int, int, int]] = None,
+        intro_outro=None,
+        timeline_time_s: float = 0.0,
+        total_duration_s: float = 0.0,
     ) -> bytes:
-        """Render visible gauges inside `region` (rx, ry, rw, rh) into packed RGBA bytes.
+        """Render visible gauges (and optional intro/outro logos) inside `region` into RGBA bytes.
 
         Reuses one persistent QImage buffer and skips re-rendering when telemetry values
-        match the previous tick (huge speedup on 1 Hz FIT data piped at 10-15 fps).
+        and intro/outro fade alphas match the previous tick.
         """
         if abs(self._cached_privacy - self.layout.privacy_radius_m) > 1e-6:
             self._rebuild_privacy_projection()
             self._last_render_key = None
 
+        hud_alpha = 1.0
+        in_alpha = 0.0
+        out_alpha = 0.0
+        if intro_outro is not None and intro_outro.is_active() and total_duration_s > 0.2:
+            hud_alpha = intro_outro.hud_alpha_at(timeline_time_s, total_duration_s)
+            in_alpha = intro_outro.intro_logo_alpha_at(timeline_time_s, total_duration_s)
+            out_alpha = intro_outro.outro_logo_alpha_at(timeline_time_s, total_duration_s)
+
         rx, ry, rw, rh = region if region is not None else (0, 0, full_width, full_height)
-        cache_key = (full_width, full_height, rx, ry, rw, rh, self._sample_cache_key(sample))
+        cache_key = (
+            full_width,
+            full_height,
+            rx,
+            ry,
+            rw,
+            rh,
+            round(hud_alpha, 2),
+            round(in_alpha, 2),
+            round(out_alpha, 2),
+            self._sample_cache_key(sample),
+        )
         if self._last_render_bytes is not None and self._last_render_key == cache_key:
             return self._last_render_bytes
 
@@ -431,15 +536,24 @@ class OverlayRenderer:
             if rx != 0 or ry != 0:
                 painter.translate(-rx, -ry)
 
-            if self.layout.theme == "enduro_hud":
-                self._draw_enduro_corner_ticks(painter, full_width, full_height)
+            if hud_alpha > 0.01:
+                if self.layout.theme == "enduro_hud":
+                    painter.save()
+                    painter.setOpacity(hud_alpha)
+                    self._draw_enduro_corner_ticks(painter, full_width, full_height)
+                    painter.restore()
 
-            for gauge in self.layout.visible_gauges():
-                gx, gy, gw, gh = gauge.pixel_rect(full_width, full_height)
-                painter.save()
-                painter.setOpacity(gauge.opacity)
-                self._draw_gauge(painter, gauge, QRectF(gx, gy, gw, gh), sample)
-                painter.restore()
+                for gauge in self.layout.visible_gauges():
+                    gx, gy, gw, gh = gauge.pixel_rect(full_width, full_height)
+                    painter.save()
+                    painter.setOpacity(gauge.opacity * hud_alpha)
+                    self._draw_gauge(painter, gauge, QRectF(gx, gy, gw, gh), sample)
+                    painter.restore()
+
+            if intro_outro is not None and (in_alpha > 0.005 or out_alpha > 0.005):
+                self._draw_intro_outro_layer(
+                    painter, full_width, full_height, intro_outro, in_alpha, out_alpha
+                )
         finally:
             painter.end()
 

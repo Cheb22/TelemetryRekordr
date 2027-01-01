@@ -241,6 +241,19 @@ class PreviewCanvas(QWidget):
         self._video_item.setZValue(1.0)
         self._scene.addItem(self._video_item)
 
+        self._fade_rect = QGraphicsRectItem(0, 0, self._canvas_w, self._canvas_h)
+        self._fade_rect.setBrush(QBrush(QColor(0, 0, 0, 255)))
+        self._fade_rect.setPen(QPen(Qt.NoPen))
+        self._fade_rect.setOpacity(0.0)
+        self._fade_rect.setZValue(2.0)
+        self._fade_rect.setAcceptedMouseButtons(Qt.NoButton)
+        self._scene.addItem(self._fade_rect)
+
+        self._bumper_item = QGraphicsPixmapItem()
+        self._bumper_item.setZValue(25.0)
+        self._bumper_item.setAcceptedMouseButtons(Qt.NoButton)
+        self._scene.addItem(self._bumper_item)
+
         self._view = _FitGraphicsView(self._scene, self)
 
         # Compact header bar above preview
@@ -322,6 +335,7 @@ class PreviewCanvas(QWidget):
             self._canvas_w, self._canvas_h = new_w, new_h
             self._scene.setSceneRect(0, 0, new_w, new_h)
             self._bg_rect.setRect(0, 0, new_w, new_h)
+            self._fade_rect.setRect(0, 0, new_w, new_h)
             self._view.fitInView(self._scene.sceneRect(), Qt.KeepAspectRatio)
 
         mode_tag = "Overlay Alpha" if transparent_mode else f"{layout.aspect_ratio}"
@@ -404,6 +418,35 @@ class PreviewCanvas(QWidget):
             _, _, gw, gh = desc.pixel_rect(self._canvas_w, self._canvas_h)
             img = self._renderer.render_single_gauge(desc, sample, gw, gh)
             item.set_rendered_image(img)
+
+    def update_intro_outro_preview(
+        self,
+        intro_outro,
+        timeline_time_s: float,
+        total_duration_s: float,
+    ) -> None:
+        """Render live black fade-in/out, HUD fade, and start/end logo bumpers on the preview canvas."""
+        if intro_outro is None or not intro_outro.is_active() or total_duration_s <= 0.2 or self._transparent_mode:
+            self._fade_rect.setOpacity(0.0)
+            self._bumper_item.setPixmap(QPixmap())
+            for item in self._gauge_items.values():
+                item.setOpacity(1.0)
+            return
+
+        dark = intro_outro.video_black_opacity_at(timeline_time_s, total_duration_s)
+        self._fade_rect.setOpacity(dark)
+
+        hud_a = intro_outro.hud_alpha_at(timeline_time_s, total_duration_s)
+        for item in self._gauge_items.values():
+            item.setOpacity(hud_a)
+
+        bumper = self._renderer.render_bumper_image(
+            self._canvas_w, self._canvas_h, intro_outro, timeline_time_s, total_duration_s
+        )
+        if bumper is not None:
+            self._bumper_item.setPixmap(QPixmap.fromImage(bumper))
+        else:
+            self._bumper_item.setPixmap(QPixmap())
 
     def _on_gauge_moved_or_resized(self, kind: str) -> None:
         item = self._gauge_items.get(kind)

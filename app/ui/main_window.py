@@ -161,6 +161,7 @@ class MainWindow(QMainWindow):
         self.inspector.stabilize_cancel_requested.connect(self._on_stabilize_cancel)
         self.inspector.highlights_requested.connect(self._on_highlights_requested)
         self.inspector.restore_full_timeline_requested.connect(self._on_restore_full_timeline)
+        self.inspector.intro_outro_changed.connect(self._on_intro_outro_changed)
 
         self.inspector.fit_import_requested.connect(self._on_import_fit)
         self.inspector.auto_sync_requested.connect(self._on_auto_sync)
@@ -486,6 +487,11 @@ class MainWindow(QMainWindow):
     def _refresh_overlays_and_sync_map(self) -> None:
         sample = self._sample_at_playhead()
         self.preview_canvas.refresh_overlays(sample)
+        self.preview_canvas.update_intro_outro_preview(
+            self.project.timeline.intro_outro,
+            self._playhead,
+            self.project.timeline.total_duration(),
+        )
         self.inspector.update_sync_map_sample(sample, units=self.project.active_layout.units)
 
     def _refresh_highlights_and_overlays(self) -> None:
@@ -950,6 +956,10 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage("Restored full ride timeline", 4000)
 
+    def _on_intro_outro_changed(self, intro_outro) -> None:
+        self.project.timeline.intro_outro = intro_outro
+        self._refresh_overlays_and_sync_map()
+
     def _on_style_preset_applied(self, theme_id: str) -> None:
         self.project.sync_shared_layout_settings()
         self.preview_canvas.rebuild_gauges()
@@ -1303,6 +1313,8 @@ class MainWindow(QMainWindow):
             self.inspector.set_sync_map_series(None)
 
         self.preview_canvas.set_layout(self.project.active_layout, transparent_mode=False)
+        if self.project.timeline.intro_outro.is_active():
+            self.inspector.sync_intro_outro_controls(self.project.timeline.intro_outro)
         self._sync_inspector_all()
         self._on_timeline_modified()
 
